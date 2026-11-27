@@ -4,6 +4,7 @@
 Imported by both the node and its expansions, so it must not import either.
 """
 
+import enum
 import functools
 import operator
 import warnings
@@ -46,7 +47,61 @@ MEMORY_ENGINE_MAX_BOX_DIM = 256
 MEMORY_ENGINE_STRIDE_ALIGNMENT = 16
 """Byte alignment of the global strides and of the contiguous box extent."""
 MEMORY_ENGINE_SHARED_ALIGNMENT = 128
-"""Byte alignment of the shared memory side of a copy."""
+"""Byte alignment of the shared memory side of a copy without swizzle."""
+
+
+class MemorySwizzle(enum.Enum):
+    """How the memory engine (TMA) permutes the 16-byte chunks of a tile in shared memory.
+
+    Swizzling can be used to remove shared-memory bank-conflicts
+
+    With a swizzle of ``S`` bytes, the 16-byte chunk ``c`` of row ``r`` of a tile (rows being the contiguous box
+    extent, at most ``S`` bytes long) lands at chunk ``c ^ (r % (S / 16))``. Warpgroup MMA reads its shared memory
+    operands in the same layouts, so the copies filling them must use the swizzle the MMA expects.
+    """
+
+    NONE = "NONE"
+    """Rows are stored densely"""
+    B32 = "32B"
+    """32-byte swizzle, chunks permute within 256-byte groups (2 chunks x 8 rows)"""
+    B64 = "64B"
+    """64-byte swizzle, chunks permute within 512-byte groups (4 chunks x 8 rows)"""
+    B128 = "128B"
+    """128-byte swizzle, chunks permute within 1024-byte groups (8 chunks x 8 rows)"""
+
+
+_SWIZZLE_BYTES = {MemorySwizzle.NONE: 0, MemorySwizzle.B32: 32, MemorySwizzle.B64: 64, MemorySwizzle.B128: 128}
+
+
+def swizzle_bytes(swizzle: MemorySwizzle) -> int:
+    """The span of ``swizzle`` in bytes, i.e. the longest row it permutes, or 0 for :attr:`MemorySwizzle.NONE`.
+
+    :param swizzle: The swizzle mode.
+    :return: The span in bytes.
+    """
+    return _SWIZZLE_BYTES[MemorySwizzle(swizzle)]
+
+
+def required_shared_alignment(swizzle: MemorySwizzle) -> int:
+    """The byte alignment the shared memory side of a memory engine copy with ``swizzle`` needs.
+
+    A swizzled tile must start at a swizzle atom (8 rows of the swizzle span), since the hardware derives the
+    permutation from the address bits.
+
+    :param swizzle: The swizzle mode.
+    :return: The alignment in bytes.
+    """
+    return max(MEMORY_ENGINE_SHARED_ALIGNMENT, 8 * swizzle_bytes(swizzle))
+
+
+def tensor_map_swizzle(swizzle: MemorySwizzle) -> str:
+    """The ``CUtensorMapSwizzle`` enumerator of ``swizzle``.
+
+    :param swizzle: The swizzle mode.
+    :return: The C++ enumerator name.
+    """
+    return f"CU_TENSOR_MAP_SWIZZLE_{swizzle.value}"
+
 
 _TMA_DATA_TYPES = {
     dtypes.bool_: "CU_TENSOR_MAP_DATA_TYPE_UINT8",
@@ -519,6 +574,13 @@ class MemoryEngineGeometry:
     """Start of copy given in element-coordinates into the global array."""
     data_type: str
     """See ``_TMA_DATA_TYPES``"""
+    swizzle: MemorySwizzle = MemorySwizzle.NONE
+    """Layout of the tile in shared memory."""
+
+    @property
+    def shared_alignment(self) -> int:
+        """Byte alignment the shared side needs."""
+        return required_shared_alignment(self.swizzle)
 
     @property
     def rank(self) -> int:
@@ -585,7 +647,9 @@ def _static_int(value: symbolic.SymExpr) -> int | None:
     return int(value)
 
 
-def memory_engine_geometry(node: nodes.Node, state: dace.SDFGState) -> tuple[MemoryEngineGeometry | None, str | None]:
+def memory_engine_geometry(
+    node: nodes.Node, state: dace.SDFGState, swizzle: MemorySwizzle | None = None
+) -> tuple[MemoryEngineGeometry | None, str | None]:
     """Derive the tensor map geometry of a ``MemoryEngineBulk`` copy.
 
     Works on the ``CopyLibraryNode`` and on its expanded tasklet (both use the ``_cpy_in``/``_cpy_out``
@@ -593,6 +657,7 @@ def memory_engine_geometry(node: nodes.Node, state: dace.SDFGState) -> tuple[Mem
 
     :param node: the copy node or expanded tasklet.
     :param state: state containing ``node``.
+    :param swizzle: the shared memory layout. ``None`` takes the ``swizzle`` of ``node`` (none for a tasklet).
     :returns: ``(geometry, None)`` if the memory engine can perform the copy, ``(None, reason)`` otherwise.
     """
     sdfg = state.sdfg
@@ -617,6 +682,10 @@ def memory_engine_geometry(node: nodes.Node, state: dace.SDFGState) -> tuple[Mem
         return None, (
             f"MemoryEngineBulk only supports GPU_Global <-> GPU_Shared copies (got {inp.storage} -> {out.storage})"
         )
+
+    if swizzle is None:
+        swizzle = getattr(node, "swizzle", MemorySwizzle.NONE)
+    swizzle = MemorySwizzle(swizzle)
 
     if inp.dtype != out.dtype:
         return None, f"input and output data types must match (got {inp.dtype} vs {out.dtype})"
@@ -673,6 +742,15 @@ def memory_engine_geometry(node: nodes.Node, state: dace.SDFGState) -> tuple[Mem
             f"the contiguous box extent must be a multiple of {MEMORY_ENGINE_STRIDE_ALIGNMENT} bytes "
             f"(got {box0} Elements x {elem_bytes}B/Element)"
         )
+    span = swizzle_bytes(swizzle)
+    if span:
+        if box0 is None:
+            return None, f"a {swizzle.value} swizzle needs a constant contiguous box extent"
+        if box0 * elem_bytes > span:
+            return None, (
+                f"the contiguous box extent must be at most the {span} byte span of a {swizzle.value} swizzle "
+                f"(got {box0} Elements x {elem_bytes}B/Element)"
+            )
     for d in gorder[1:]:
         stride = _static_int(gdesc.strides[d])
         if stride is not None and (stride * elem_bytes) % MEMORY_ENGINE_STRIDE_ALIGNMENT != 0:
@@ -683,8 +761,9 @@ def memory_engine_geometry(node: nodes.Node, state: dace.SDFGState) -> tuple[Mem
     # When offsetting into a shared memory container, the base address must be aligned. For symbolic offsets, this
     # can't be checked statically and the hardware faults at runtime.
     soffset = _static_int(sum(m * s for m, s in zip(ssubset.min_element(), sdesc.strides)))
-    if soffset is not None and (soffset * elem_bytes) % MEMORY_ENGINE_SHARED_ALIGNMENT != 0:
-        return None, f"the shared region must start {MEMORY_ENGINE_SHARED_ALIGNMENT} byte aligned"
+    alignment = required_shared_alignment(swizzle)
+    if soffset is not None and (soffset * elem_bytes) % alignment != 0:
+        return None, f"the shared region must start {alignment} byte aligned"
 
     gmin = gsubset.min_element()
     return MemoryEngineGeometry(
@@ -700,6 +779,7 @@ def memory_engine_geometry(node: nodes.Node, state: dace.SDFGState) -> tuple[Mem
         box=box,
         coords=[gmin[d] for d in gorder],
         data_type=_TMA_DATA_TYPES[gdesc.dtype],
+        swizzle=swizzle,
     ), None
 
 
@@ -798,9 +878,10 @@ def memory_engine_bulk_reason(node: nodes.Node, state: dace.SDFGState) -> str | 
 
 
 def mark_memory_engine_shared_static(node: nodes.Node, state: dace.SDFGState, geometry: MemoryEngineGeometry):
-    """Pin the shared side of a ``MemoryEngineBulk`` copy to static shared memory, which is aligned for the memory
-    engine. If the static shared memory of the kernel then overflows, the CUDA compiler rejects the kernel instead of
-    the copy faulting at run time. Other containers left to the planner move to dynamic shared memory first.
+    """Pin the shared side of a ``MemoryEngineBulk`` copy to static shared memory and align it as the memory engine
+    requires (``geometry.shared_alignment``). Only containers the memory engine uses get the alignment. If the static
+    shared memory of the kernel then overflows, the CUDA compiler rejects the kernel instead of the copy faulting at
+    run time. Other containers left to the planner move to dynamic shared memory first.
 
     TODO: Implement dynamic memory alignment
     """
@@ -808,6 +889,7 @@ def mark_memory_engine_shared_static(node: nodes.Node, state: dace.SDFGState, ge
     desc = sdfg.arrays[name]
     if desc.storage == dtypes.StorageType.GPU_Shared:
         desc.storage = dtypes.StorageType.GPU_Shared(dynamic=False)
+    desc.alignment = max(desc.alignment, geometry.shared_alignment)
 
 
 class MemoryEngineAsyncMode:
@@ -904,7 +986,7 @@ def _build_memory_engine_desc_code(
         f"const cuuint64_t _tma_dims[{geometry.rank}] = {{{dims_str}}};\n"
         f"const cuuint64_t _tma_strides[{max(geometry.rank - 1, 1)}] = {{{strides_str}}};\n"
         f"const cuuint32_t _tma_box[{geometry.rank}] = {{{box_str}}};\n"
-        f"{MEMORY_ENGINE_DESC_OUTPUT_NAME} = dace::cuda::make_tiled_tensor_map(__state, {geometry.data_type}, (void *)({MEMORY_ENGINE_GLOBAL_INPUT_NAME} + {sym2cpp(offset)}), {geometry.rank}, _tma_dims, _tma_strides, _tma_box);\n"
+        f"{MEMORY_ENGINE_DESC_OUTPUT_NAME} = dace::cuda::make_tiled_tensor_map(__state, {geometry.data_type}, (void *)({MEMORY_ENGINE_GLOBAL_INPUT_NAME} + {sym2cpp(offset)}), {geometry.rank}, _tma_dims, _tma_strides, _tma_box, {tensor_map_swizzle(geometry.swizzle)});\n"
     )
 
 

@@ -77,25 +77,26 @@ PFN_cuTensorMapEncodeTiled_v12000 get_cuTensorMapEncodeTiled(State* __state) {
 
 /// Encode a tiled tensor map (TMA descriptor). All arrays are in TMA order:
 /// dimension 0 is the contiguous one. ``strides_bytes`` holds ``rank - 1``
-/// strides (in bytes) of dimensions 1..rank-1.
+/// strides (in bytes) of dimensions 1..rank-1. ``swizzle`` sets the layout
+/// of the tile in shared memory (see ``MemorySwizzle`` in DaCe).
 template <typename State>
-CUtensorMap make_tiled_tensor_map(State* __state, CUtensorMapDataType dtype,
-                                  void* global_address, cuuint32_t rank,
-                                  const cuuint64_t* dims,
-                                  const cuuint64_t* strides_bytes,
-                                  const cuuint32_t* box) {
+CUtensorMap make_tiled_tensor_map(
+    State* __state, CUtensorMapDataType dtype, void* global_address,
+    cuuint32_t rank, const cuuint64_t* dims, const cuuint64_t* strides_bytes,
+    const cuuint32_t* box,
+    CUtensorMapSwizzle swizzle = CU_TENSOR_MAP_SWIZZLE_NONE) {
   CUtensorMap tensor_map;
   cuuint32_t element_strides[5] = {1, 1, 1, 1, 1};
   CUresult result = get_cuTensorMapEncodeTiled(__state)(
       &tensor_map, dtype, rank, global_address, dims, strides_bytes, box,
-      element_strides, CU_TENSOR_MAP_INTERLEAVE_NONE,
-      CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE,
-      CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+      element_strides, CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle,
+      CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
   if (result != CUDA_SUCCESS) {
-    fprintf(
-        stderr,
-        "cuTensorMapEncodeTiled failed (error %d) for address %p, rank %u:\n",
-        static_cast<int>(result), global_address, rank);
+    fprintf(stderr,
+            "cuTensorMapEncodeTiled failed (error %d) for address %p, rank %u, "
+            "swizzle %d:\n",
+            static_cast<int>(result), global_address, rank,
+            static_cast<int>(swizzle));
     for (cuuint32_t i = 0; i < rank; ++i) {
       fprintf(
           stderr, "  dim %u: size %llu, stride %llu B, box %u\n", i,
@@ -105,7 +106,8 @@ CUtensorMap make_tiled_tensor_map(State* __state, CUtensorMapDataType dtype,
     }
     fprintf(stderr,
             "Requirements: 16 B aligned address, strides multiple of 16 B, box "
-            "<= 256, box[0] * element size multiple of 16 B\n");
+            "<= 256, box[0] * element size multiple of 16 B and at most the "
+            "swizzle span\n");
     std::abort();
   }
   return tensor_map;
@@ -210,11 +212,9 @@ __device__ __forceinline__ void tma_load(void* smem, const CUtensorMap* desc,
 /// others only arrive. Returns the arrival token, which
 /// ``mbarrier_wait_token`` waits on before the shared buffer is read.
 template <int Rank>
-__device__ __forceinline__ uint64_t tma_load_async(void* smem,
-                                                   const CUtensorMap* desc,
-                                                   const int32_t (&coords)[Rank],
-                                                   const uint64_t* barrier,
-                                                   uint32_t bytes) {
+__device__ __forceinline__ uint64_t tma_load_async(
+    void* smem, const CUtensorMap* desc, const int32_t (&coords)[Rank],
+    const uint64_t* barrier, uint32_t bytes) {
   uint64_t* bar = const_cast<uint64_t*>(barrier);
   if (is_leader_thread()) {
     ::cuda::ptx::cp_async_bulk_tensor(::cuda::ptx::space_shared,
