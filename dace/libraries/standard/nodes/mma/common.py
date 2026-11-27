@@ -18,6 +18,10 @@ exactly ``K`` contiguous elements. For the wgmma instructions, a row is one swiz
 128 bytes) and the tile is swizzled as the memory engine writes it (``MemorySwizzle``).
 """
 
+from dataclasses import dataclass
+
+from dace import dtypes
+
 A_CONNECTOR = "_a"
 """``A`` operand: a ``GPU_Shared`` ``[M, K]`` tile or an A fragment."""
 B_CONNECTOR = "_b"
@@ -26,3 +30,43 @@ C_INPUT_CONNECTOR = "_cin"
 """The accumulator fragment before the MMA."""
 C_OUTPUT_CONNECTOR = "_c"
 """The accumulator fragment after the MMA (wired to the same container as ``_cin``)."""
+
+WARPGROUP_THREADS = 128
+"""Threads that execute one warpgroup MMA instruction together."""
+FRAGMENT_ROWS = 64
+"""Rows (M) of the fragment one warpgroup MMA instruction computes."""
+
+
+@dataclass(frozen=True)
+class InputType:
+    """How the warpgroup MMA instructions treat one input data type."""
+
+    ptx: str
+    """Type in the instruction name."""
+    k_step: int
+    """K of one instruction."""
+    a_elements: int
+    """Elements of one instruction step of the A fragment per thread."""
+
+
+INPUT_TYPES = {
+    dtypes.float16: InputType(ptx="f16", k_step=16, a_elements=8),
+    # fp32 operands are multiplied as tf32
+    dtypes.float32: InputType(ptx="tf32", k_step=8, a_elements=4),
+}
+"""Supported operand types."""
+
+
+def input_type(dtype: dtypes.typeclass) -> InputType | None:
+    """The instruction properties of operand type ``dtype``, or None if it is not supported."""
+    return INPUT_TYPES.get(dtype)
+
+
+def warpgroups(block_threads: int) -> int:
+    """The number of warpgroups of a block of ``block_threads`` threads."""
+    return block_threads // WARPGROUP_THREADS
+
+
+def fragments_per_warpgroup(m: int, block_threads: int) -> int:
+    """How many 64-row fragments each warpgroup computes of an ``m``-row tile."""
+    return m // (FRAGMENT_ROWS * warpgroups(block_threads))

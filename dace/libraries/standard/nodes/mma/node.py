@@ -1,9 +1,41 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """``MMA`` library node: a block-collective matrix multiply-accumulate on a tile, with Hopper warpgroup MMA."""
 
-from dace import SDFG, SDFGState, library, nodes, properties
+from dataclasses import dataclass
+
+from dace import SDFG, SDFGState, dtypes, library, nodes, properties
 from dace.libraries.standard.nodes.copy.common import MemorySwizzle
 from dace.libraries.standard.nodes.mma import common
+
+
+@dataclass
+class MMAOperands:
+    """The validated operands of an ``MMA`` node."""
+
+    m: int
+    n: int
+    k: int
+    dtype: dtypes.typeclass
+    """Type of ``A`` and ``B``."""
+    block_threads: int
+    a_in_registers: bool
+    """Whether ``A`` is an A fragment (else a ``GPU_Shared`` tile)."""
+    swizzle_a: MemorySwizzle | None
+    """Layout of the ``A`` tile (None for an A fragment)."""
+    swizzle_b: MemorySwizzle
+
+    @property
+    def itype(self) -> common.InputType:
+        return common.INPUT_TYPES[self.dtype]
+
+    @property
+    def fragments(self) -> int:
+        """Number of 64-row fragments per warpgroup."""
+        return common.fragments_per_warpgroup(self.m, self.block_threads)
+
+    @property
+    def k_steps(self) -> int:
+        return self.k // self.itype.k_step
 
 
 def mma_operands(node: "MMA", state: SDFGState, wgmma: bool) -> tuple[MMAOperands | None, str | None]:
