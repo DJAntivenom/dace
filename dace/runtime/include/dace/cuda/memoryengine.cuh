@@ -115,16 +115,6 @@ CUtensorMap make_tiled_tensor_map(
 
 #ifdef __CUDACC__
 
-/// Linear thread index within the block.
-__device__ __forceinline__ unsigned int linear_thread_index() {
-  return threadIdx.x + (threadIdx.y + threadIdx.z * blockDim.y) * blockDim.x;
-}
-
-/// The single thread that issues memory engine operations.
-__device__ __forceinline__ bool is_leader_thread() {
-  return linear_thread_index() == 0;
-}
-
 /// Number of threads in the block.
 __device__ __forceinline__ uint32_t block_thread_count() {
   return blockDim.x * blockDim.y * blockDim.z;

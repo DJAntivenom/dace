@@ -68,6 +68,14 @@ typedef cudaError_t gpuError_t;
 
 namespace dace {
 namespace cuda {
+/// CONSTANTS
+
+/// Number of threads in a warp
+static constexpr int WARP_THREADS = 32;
+/// Threads/lanes per quad
+static constexpr int QUAD_LANES = 4;
+
+
 struct Context {
   int num_streams;
   int num_events;
@@ -129,6 +137,16 @@ static inline gpuError_t request_dynamic_shared_memory(const void *kernel,
     fflush(stdout);
   }
   return err;
+}
+
+/// Linear thread index within the block.
+__device__ __forceinline__ unsigned int linear_thread_index() {
+  return threadIdx.x + (threadIdx.y + threadIdx.z * blockDim.y) * blockDim.x;
+}
+
+/// The single thread that issues memory engine operations.
+__device__ __forceinline__ bool is_leader_thread() {
+  return linear_thread_index() == 0;
 }
 
 }  // namespace cuda
