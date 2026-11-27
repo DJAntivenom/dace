@@ -23,7 +23,7 @@ from dataclasses import dataclass
 import dace
 from dace import data, dtypes, nodes, symbolic
 from dace.codegen.common import get_gpu_backend
-from dace.libraries.standard.nodes.copy.common import MemorySwizzle
+from dace.libraries.standard.nodes.copy.common import MemorySwizzle, swizzle_bytes
 from dace.sdfg.scope import is_in_scope
 
 A_CONNECTOR = "_a"
@@ -39,6 +39,8 @@ WARPGROUP_THREADS = 128
 """Threads that execute one warpgroup MMA instruction together."""
 FRAGMENT_ROWS = 64
 """Rows (M) of the fragment one warpgroup MMA instruction computes."""
+ACCUMULATOR_TYPE = dtypes.float32
+"""Type of the accumulator fragment."""
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,11 @@ def wgmma_swizzle_for(k: int, dtype: dtypes.typeclass) -> MemorySwizzle | None:
     """The swizzle whose span is a row of ``K`` elements of ``dtype``, or None if there is none."""
     span = k * dtype.bytes
     return {32: MemorySwizzle.B32, 64: MemorySwizzle.B64, 128: MemorySwizzle.B128}.get(span)
+
+
+def swizzle_span_template(swizzle: MemorySwizzle | None) -> int:
+    """The template argument of ``dace::cuda::wgmma::swizzled_offset`` (0 for unswizzled tiles)."""
+    return swizzle_bytes(swizzle) if swizzle is not None else 0
 
 
 def cuda_archs_support_wgmma() -> bool:

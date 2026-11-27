@@ -5,8 +5,10 @@ from dataclasses import dataclass
 
 from dace import SDFG, SDFGState, dtypes, library, nodes, properties
 from dace.data import Array
+from dace.libraries.standard.environments.wgmma import WarpgroupMMA
 from dace.libraries.standard.nodes.copy.common import MemorySwizzle
 from dace.libraries.standard.nodes.mma import common
+from dace.transformation.transformation import ExpandTransformation
 
 
 @dataclass
@@ -154,14 +156,100 @@ def _fragment_reason(desc, edge, dtype: dtypes.typeclass, elements: int, name: s
     return None
 
 
+def pure_code(ops: MMAOperands) -> str:
+    """The device code of the ``pure`` expansion: every thread computes its own accumulator elements in the
+    fragment layout of the warpgroup MMA instructions, reading A and B from shared memory (or gathering A from the
+    A fragments of its quad with warp shuffles)."""
+    n_acc = ops.n // 2
+    ctype = ops.dtype.ctype
+    span_b = common.swizzle_span_template(ops.swizzle_b)
+    lines = [
+        "const int __wg = dace::cuda::wgmma::warpgroup_index();",
+        "const int __lane = dace::cuda::wgmma::warpgroup_thread() % WARP_THREADS;",
+        f"for (int __s = 0; __s < {ops.fragments}; ++__s) {{",
+        f"    for (int __i = 0; __i < {n_acc}; ++__i) {{",
+        "        const auto [__row, __col] = dace::cuda::wgmma::acc_coord(__i);",
+        f"        const int __m = (__wg * {ops.fragments} + __s) * {common.FRAGMENT_ROWS} + __row;",
+        f"        float __acc = {common.C_INPUT_CONNECTOR}[__s * {n_acc} + __i];",
+        f"        for (int __k = 0; __k < {ops.k}; ++__k) {{",
+    ]
+    if ops.a_in_registers:
+        e = ops.itype.a_elements
+        step = ops.itype.k_step
+        # The element of the A fragment holding (row half, k) of this thread's rows, and the lane of the quad
+        # holding it; the row half of accumulator element __i is (__i % 4) / 2
+        if e == 8:
+            elem = "(__kk % 2) + 2 * __half + 4 * (__kk / 8)"
+            quad_lane = "(__kk % 8) / 2"
+        else:
+            elem = "__half + 2 * (__kk / 4)"
+            quad_lane = "__kk % 4"
+        lines += [
+            "            const int __half = (__i % 4) / 2;",
+            f"            const int __ks = __k / {step}, __kk = __k % {step};",
+            f"            const {ctype} __own = {common.A_CONNECTOR}[(__s * {ops.k_steps} + __ks) * {e} + {elem}];",
+            f"            const float __a = float(__shfl_sync(0xffffffffu, __own, (__lane & ~3) | ({quad_lane})));",
+        ]
+    else:
+        span_a = common.swizzle_span_template(ops.swizzle_a)
+        lines.append(
+            f"            const float __a = float({common.A_CONNECTOR}[dace::cuda::wgmma::swizzled_offset<{span_a}, {ctype}>"
+            f"(__m, __k, {ops.k})]);"
+        )
+    lines += [
+        f"            __acc += __a * float({common.B_CONNECTOR}[dace::cuda::wgmma::swizzled_offset<{span_b}, {ctype}>"
+        f"(__col, __k, {ops.k})]);",
+        "        }",
+        f"        {common.C_OUTPUT_CONNECTOR}[__s * {n_acc} + __i] = __acc;",
+        "    }",
+        "}",
+    ]
+    return "\n".join(lines)
+
+
+def _tasklet(node: "MMA", ops: MMAOperands, code: str) -> nodes.Tasklet:
+    operand = dtypes.pointer(ops.dtype)
+    acc = dtypes.pointer(common.ACCUMULATOR_TYPE)
+    return nodes.Tasklet(
+        node.label,
+        inputs={common.A_CONNECTOR: operand, common.B_CONNECTOR: operand, common.C_INPUT_CONNECTOR: acc},
+        outputs={common.C_OUTPUT_CONNECTOR: acc},
+        code=code,
+        language=dtypes.Language.CPP,
+        side_effects=True,
+    )
+
+
+@library.expansion
+class ExpandMMAPure(ExpandTransformation):
+    """Reference implementation in plain CUDA, on any GPU: every thread computes its accumulator elements in the
+    fragment layout of the warpgroup MMA, so fragments can be exchanged with the ``wgmma`` expansion."""
+
+    environments = [WarpgroupMMA]
+
+    @staticmethod
+    def expansion(node: "MMA", parent_state: SDFGState, parent_sdfg: SDFG) -> nodes.Tasklet:
+        ops, reason = mma_operands(node, parent_state, wgmma=False)
+        if reason is not None:
+            raise ValueError(f"Cannot expand {node.label}: {reason}")
+        # Threads may still read the operands while others overwrite them afterwards: every thread finishes first
+        return _tasklet(node, ops, pure_code(ops) + "\n__syncthreads();")
+
+
 @library.node
 class MMA(nodes.LibraryNode):
     """``C[M, N] += A[M, K] @ B[K, N]`` on one tile, computed by every thread of the thread block together.
 
     ``C`` is an accumulator fragment (``_cin`` and ``_c`` connect to the same per-thread ``Register`` array), ``B`` a
     K-major ``[N, K]`` tile in ``GPU_Shared`` memory, and ``A`` a ``[M, K]`` tile in ``GPU_Shared`` memory or an A
-    fragment.
+    fragment. See :mod:`dace.libraries.standard.nodes.mma.common` for the layouts.
+
+    Implementations:
+    - ``pure``: plain CUDA on any GPU, for unswizzled or swizzled tiles.
     """
+
+    implementations = {"pure": ExpandMMAPure}
+    default_implementation = "pure"
 
     shape = properties.ListProperty(element_type=int, default=[64, 64, 16], desc="Tile shape [M, N, K].")
     swizzle_a = properties.EnumProperty(

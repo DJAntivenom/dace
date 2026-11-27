@@ -65,87 +65,11 @@ static constexpr int WARPGROUP_ROWS = 64;
 static constexpr int WARP_ROWS =
     WARPGROUP_ROWS / (WARPGROUP_THREADS / WARP_THREADS);
 
-#ifdef __CUDACC__
-
-/// Index of the warpgroup of the calling thread within the block.
-__device__ __forceinline__ int warpgroup_index() {
-  return linear_thread_index() / WARPGROUP_THREADS;
-}
-
-/// Index of the calling thread within its warpgroup.
-__device__ __forceinline__ int warpgroup_thread() {
-  return linear_thread_index() % WARPGROUP_THREADS;
-}
-
-/// Row and column (within a 64 x N subtile) of element ``i`` of the
-/// accumulator fragment of the calling thread.
-__device__ __forceinline__ void acc_coord(int i, int& row, int& col) {
-  // The accumulator layout for .f32 groups two consecutive elements into one
-  // "pack"
-  static constexpr int ELEMENTS_PER_PACK = 2;
-  // Each quad is given one row per subtile of a subfragment
-  static constexpr int ROWS_PER_SUBTILE = WARP_THREADS / QUAD_LANES;
-  static constexpr int COLS_PER_SUBTILE = 8;
-
-  const int t = warpgroup_thread();
-  const int warp = t / WARP_THREADS, lane = t % WARP_THREADS;
-
-  // The ``% 4`` comes from the fact that there are 2 elements per pack and
-  // 2 packs in row-direction before the pattern repeats (because there are
-  // 2 subtiles per warp in row-direction and each holds 1 pack).
-  row = WARP_ROWS * warp + lane / QUAD_LANES +
-        ROWS_PER_SUBTILE * ((i % 4) / ELEMENTS_PER_PACK);
-  // The ``/ 4`` comes from the same reason as described above, it describes
-  // the number of elements before the pattern of subtiles repeats.
-  col = COLS_PER_SUBTILE * (i / 4) + ELEMENTS_PER_PACK * (lane % QUAD_LANES) +
-        i % ELEMENTS_PER_PACK;
-}
-
-/// Row and column (within a 64 x K-step subtile) of element ``e`` of one
-/// K-step of the A fragment of the calling thread. A K-step is 16 halves
-/// (``elements == 8``) or 8 tf32 values (``elements == 4``).
-template <int elementsK>
-__device__ __forceinline__ void a_coord(int e, int& row, int& col) {
-  static_assert(one_of(elementsK, 8, 4), "f16 or tf32 A fragments");
-
-  // Each quad is given one row per subtile of a subfragment
-  static constexpr int ROWS_PER_SUBTILE = WARP_THREADS / QUAD_LANES;
-
-  const int t = warpgroup_thread();
-  const int warp = t / WARP_THREADS, lane = t % WARP_THREADS;
-  if constexpr (elementsK == 8) {  // fp16
-    static constexpr int COLS_PER_SUBTILE = 8;
-    row =
-        WARP_ROWS * warp + lane / QUAD_LANES + ROWS_PER_SUBTILE * ((e / 2) % 2);
-    col = 2 * (lane % QUAD_LANES) + e % 2 + COLS_PER_SUBTILE * (e / 4);
-  } else {
-    static constexpr int COLS_PER_SUBTILE = 4;
-    row = WARP_ROWS * warp + lane / QUAD_LANES + ROWS_PER_SUBTILE * (e % 2);
-    col = lane % QUAD_LANES + COLS_PER_SUBTILE * (e / 2);
-  }
-}
-
-#endif  // __CUDACC__
-
-/// Element offset of (``row``, ``col``) in a K-major tile whose rows are
-/// ``SpanBytes`` bytes long and swizzled as the memory engine writes them:
-/// address bits ``[4, 4 + log2(SpanBytes / 16))`` are XORed with the bits
-/// from bit 7 up (CUTLASS ``Swizzle<log2(SpanBytes / 16), 4, 3>``).
-/// ``SpanBytes == 0`` means unswizzled rows of ``row_elements`` elements.
-template <int swizzle_bytes, typename T>
-__host__ __device__ __forceinline__ int swizzled_offset(int row, int col,
-                                                        int row_elements) {
-  if (swizzle_bytes == 0) {
-    return row * row_elements + col;
-  }
-  const int bytes = row * swizzle_bytes + col * static_cast<int>(sizeof(T));
-  const int swizzled = bytes ^ (((bytes >> 7) & (swizzle_bytes / 16 - 1)) << 4);
-  return swizzled / static_cast<int>(sizeof(T));
-}
-
-#ifdef __CUDACC__
-
 namespace detail {
+struct Coordinate {
+  int row, col;
+};
+
 enum class SwizzleLayout : uint64_t {
   NO_SWIZZLE = 0,
   SWIZZLE_128B = 1,
@@ -170,6 +94,92 @@ __device__ __host__ static constexpr SwizzleLayout bytes_to_swizzle(int bytes) {
 }
 
 }  // namespace detail
+
+#ifdef __CUDACC__
+
+/// Index of the warpgroup of the calling thread within the block.
+__device__ __forceinline__ int warpgroup_index() {
+  return linear_thread_index() / WARPGROUP_THREADS;
+}
+
+/// Index of the calling thread within its warpgroup.
+__device__ __forceinline__ int warpgroup_thread() {
+  return linear_thread_index() % WARPGROUP_THREADS;
+}
+
+/// Row and column (within a 64 x N subtile) of element ``i`` of the
+/// accumulator fragment of the calling thread.
+__device__ __forceinline__ detail::Coordinate acc_coord(int i) {
+  // The accumulator layout for .f32 groups two consecutive elements into one
+  // "pack"
+  static constexpr int ELEMENTS_PER_PACK = 2;
+  // Each quad is given one row per subtile of a subfragment
+  static constexpr int ROWS_PER_SUBTILE = WARP_THREADS / QUAD_LANES;
+  static constexpr int COLS_PER_SUBTILE = 8;
+
+  const int t = warpgroup_thread();
+  const int warp = t / WARP_THREADS, lane = t % WARP_THREADS;
+
+  // The ``% 4`` comes from the fact that there are 2 elements per pack and
+  // 2 packs in row-direction before the pattern repeats (because there are
+  // 2 subtiles per warp in row-direction and each holds 1 pack).
+  const int row = WARP_ROWS * warp + lane / QUAD_LANES +
+                  ROWS_PER_SUBTILE * ((i % 4) / ELEMENTS_PER_PACK);
+  // The ``/ 4`` comes from the same reason as described above, it describes
+  // the number of elements before the pattern of subtiles repeats.
+  const int col = COLS_PER_SUBTILE * (i / 4) +
+                  ELEMENTS_PER_PACK * (lane % QUAD_LANES) +
+                  i % ELEMENTS_PER_PACK;
+
+  return {row, col};
+}
+
+/// Row and column (within a 64 x K-step subtile) of element ``e`` of one
+/// K-step of the A fragment of the calling thread. A K-step is 16 halves
+/// (``elements == 8``) or 8 tf32 values (``elements == 4``).
+template <int elementsK>
+__device__ __forceinline__ detail::Coordinate a_coord(int e) {
+  static_assert(one_of(elementsK, 8, 4), "f16 or tf32 A fragments");
+
+  // Each quad is given one row per subtile of a subfragment
+  static constexpr int ROWS_PER_SUBTILE = WARP_THREADS / QUAD_LANES;
+
+  const int t = warpgroup_thread();
+  const int warp = t / WARP_THREADS, lane = t % WARP_THREADS;
+  int row, col;
+  if constexpr (elementsK == 8) {  // fp16
+    static constexpr int COLS_PER_SUBTILE = 8;
+    row =
+        WARP_ROWS * warp + lane / QUAD_LANES + ROWS_PER_SUBTILE * ((e / 2) % 2);
+    col = 2 * (lane % QUAD_LANES) + e % 2 + COLS_PER_SUBTILE * (e / 4);
+  } else {
+    static constexpr int COLS_PER_SUBTILE = 4;
+    row = WARP_ROWS * warp + lane / QUAD_LANES + ROWS_PER_SUBTILE * (e % 2);
+    col = lane % QUAD_LANES + COLS_PER_SUBTILE * (e / 2);
+  }
+
+  return {row, col};
+}
+
+#endif  // __CUDACC__
+
+/// Element offset of (``row``, ``col``) in a K-major tile whose rows are
+/// ``SpanBytes`` bytes long and swizzled as the memory engine writes them:
+/// address bits ``[4, 4 + log2(SpanBytes / 16))`` are XORed with the bits
+/// from bit 7 up (CUTLASS ``Swizzle<log2(SpanBytes / 16), 4, 3>``).
+/// ``SpanBytes == 0`` means unswizzled rows of ``row_elements`` elements.
+template <int swizzle_bytes, typename T>
+__host__ __device__ __forceinline__ int swizzled_offset(int row, int col,
+                                                        int row_elements) {
+  if (swizzle_bytes == 0) {
+    return row * row_elements + col;
+  }
+  const int bytes = row * swizzle_bytes + col * static_cast<int>(sizeof(T));
+  const int swizzled = bytes ^ (((bytes >> 7) & (swizzle_bytes / 16 - 1)) << 4);
+  return swizzled / static_cast<int>(sizeof(T));
+}
+
+#ifdef __CUDACC__
 
 /// The layout type bit of a shared memory matrix descriptor for a swizzle span.
 template <int swizzle_bytes>
