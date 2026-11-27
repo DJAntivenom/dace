@@ -728,8 +728,7 @@ class ExpandTransformation(PatternTransformation):
     def expansion(node: nd.LibraryNode, parent_state: SDFGState, parent_sdfg: SDFG, *args, **kwargs):
         raise NotImplementedError("Must be implemented by subclass")
 
-    @staticmethod
-    def postprocessing(sdfg, state, expansion):
+    def postprocessing(self, sdfg, state, expansion):
         pass
 
     def apply(self, state, sdfg, *args, **kwargs):
@@ -781,7 +780,7 @@ class ExpandTransformation(PatternTransformation):
             dealias.integrate_nested_sdfg(expansion.sdfg)
             infer_types.set_default_schedule_and_storage_types(expansion.sdfg, [node.schedule], True)
 
-        type(self).postprocessing(sdfg, state, expansion)
+        self.postprocessing(sdfg, state, expansion)
 
     def to_json(self, parent=None) -> dict[str, Any]:
         props = serialize.all_properties_to_json(self)

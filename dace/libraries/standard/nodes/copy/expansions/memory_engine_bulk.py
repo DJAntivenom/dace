@@ -16,6 +16,7 @@ from dace.libraries.standard.nodes.copy.common import (
     CUtensorMap,
     MemoryEngineAsyncMode,
     MemoryEngineGeometry,
+    MemorySwizzle,
     _build_memory_engine_barrier_init_code,
     _build_memory_engine_bulk_copy_code,
     _build_memory_engine_desc_code,
@@ -46,7 +47,8 @@ class ExpandMemoryEngineBulk(ExpandTransformation):
       ``InsertAsyncWaits`` already wired the barrier of an asynchronous load (see ``memory_engine_async_mode``).
 
     The shared side is pinned to static shared memory (``GPU_Shared(dynamic=False)``), because currently
-    only static shared memory is aligned to 128B as the memory engine requires.
+    only static shared memory can be aligned as the memory engine requires (128 bytes, or a whole swizzle group of up
+    to 1024 bytes for a swizzled tile). Its descriptor's ``alignment`` is raised accordingly.
 
     Caller must place this expansion outside any enclosing ``GPU_ThreadBlock`` map. This expansion *is*
     the thread-block-level operation.
@@ -55,6 +57,12 @@ class ExpandMemoryEngineBulk(ExpandTransformation):
     """
 
     environments = [MemoryEngine]
+
+    def apply(self, state: SDFGState, sdfg: SDFG, *args, **kwargs):
+        # The expanded tasklet no longer knows the swizzle of the copy, which ``postprocessing`` needs
+        node = state.node(self.subgraph[type(self)._match_node])
+        self._swizzle = MemorySwizzle(node.swizzle)
+        super().apply(state, sdfg, *args, **kwargs)
 
     @staticmethod
     def expansion(node, parent_state, parent_sdfg):
@@ -83,9 +91,8 @@ class ExpandMemoryEngineBulk(ExpandTransformation):
             language=dace.Language.CPP,
         )
 
-    @staticmethod
-    def postprocessing(sdfg: SDFG, state: SDFGState, expansion: nodes.Tasklet):
-        geometry, reason = memory_engine_geometry(expansion, state)
+    def postprocessing(self, sdfg: SDFG, state: SDFGState, expansion: nodes.Tasklet):
+        geometry, reason = memory_engine_geometry(expansion, state, getattr(self, "_swizzle", MemorySwizzle.NONE))
         if reason is not None:
             raise ValueError(f"Cannot expand {expansion} with MemoryEngineBulk: {reason}")
         mark_memory_engine_shared_static(expansion, state, geometry)

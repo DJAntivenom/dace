@@ -9,6 +9,7 @@ from dace.libraries.standard.nodes.copy.common import (
     INPUT_CONNECTOR_NAME,
     MEMORY_ENGINE_BARRIER_INPUT_NAME,
     OUTPUT_CONNECTOR_NAME,
+    MemorySwizzle,
 )
 
 if TYPE_CHECKING:
@@ -55,10 +56,19 @@ class CopyLibraryNode(nodes.LibraryNode):
         "first reader. Stores and other implementations ignore it, and so does a load whose wait was not placed.",
     )
 
-    def __init__(self, name, *args, sync=True, asynchronous=True, **kwargs):
+    swizzle = properties.EnumProperty(
+        dtype=MemorySwizzle,
+        default=MemorySwizzle.NONE,
+        category="Memory",
+        desc="Layout of the tile a MemoryEngineBulk copy writes to (or reads from) shared memory. Other "
+        "implementations only support ``NONE``.",
+    )
+
+    def __init__(self, name, *args, sync=True, asynchronous=True, swizzle=MemorySwizzle.NONE, **kwargs):
         super().__init__(name, *args, inputs={INPUT_CONNECTOR_NAME}, outputs={OUTPUT_CONNECTOR_NAME}, **kwargs)
         self.sync = sync
         self.asynchronous = asynchronous
+        self.swizzle = swizzle
 
     def src_storage(self, state) -> dtypes.StorageType:
         """Storage of the array feeding ``_cpy_in``, or ``Default`` if unwired.
