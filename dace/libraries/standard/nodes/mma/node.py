@@ -4,6 +4,7 @@
 from dataclasses import dataclass
 
 from dace import SDFG, SDFGState, dtypes, library, nodes, properties
+from dace.data import Array
 from dace.libraries.standard.nodes.copy.common import MemorySwizzle
 from dace.libraries.standard.nodes.mma import common
 
@@ -46,7 +47,111 @@ def mma_operands(node: "MMA", state: SDFGState, wgmma: bool) -> tuple[MMAOperand
     :param wgmma: Also require what the warpgroup MMA instructions need (swizzled operands, ``sm_90a``).
     :return: ``(operands, None)`` if ``node`` can expand, ``(None, reason)`` otherwise.
     """
-    raise NotImplementedError
+    sdfg = state.sdfg
+    if len(node.shape) != 3:
+        return None, f"shape must be [M, N, K] (got {node.shape})"
+    m, n, k = (int(s) for s in node.shape)
+    reason = common.block_level_reason(sdfg, state, node)
+    if reason is not None:
+        return None, reason
+    threads = common.block_threads(sdfg, state, node)
+    rows = common.FRAGMENT_ROWS * common.warpgroups(threads)
+    if m <= 0 or m % rows:
+        return None, f"M ({m}) must be a positive multiple of 64 rows per warpgroup ({rows} for {threads} threads)"
+    if n <= 0 or n % 8:
+        return None, f"N ({n}) must be a positive multiple of 8"
+
+    edges = {}
+    for conn, out in (
+        (common.A_CONNECTOR, False),
+        (common.B_CONNECTOR, False),
+        (common.C_INPUT_CONNECTOR, False),
+        (common.C_OUTPUT_CONNECTOR, True),
+    ):
+        edge = common.edge_of(state, node, conn, out)
+        if edge is None or edge.data.is_empty():
+            return None, f"connector {conn} must be connected"
+        edges[conn] = edge
+    descs = {conn: sdfg.arrays[edge.data.data] for conn, edge in edges.items()}
+
+    a_desc, b_desc = descs[common.A_CONNECTOR], descs[common.B_CONNECTOR]
+    dtype = b_desc.dtype
+    itype = common.input_type(dtype)
+    if itype is None:
+        return None, f"operand type {dtype.to_string()} is not supported (float16, or float32 computed as tf32)"
+    if a_desc.dtype != dtype:
+        return None, f"A and B must have the same type (got {a_desc.dtype.to_string()} and {dtype.to_string()})"
+    if k <= 0 or k % itype.k_step:
+        return None, f"K ({k}) must be a positive multiple of {itype.k_step} for {dtype.to_string()}"
+
+    # Accumulator: one fragment, read and written in place
+    acc_elements = common.accumulator_elements(m, n, threads)
+    if edges[common.C_INPUT_CONNECTOR].data.data != edges[common.C_OUTPUT_CONNECTOR].data.data:
+        return None, f"{common.C_INPUT_CONNECTOR} and {common.C_OUTPUT_CONNECTOR} must be the same fragment"
+    for conn in (common.C_INPUT_CONNECTOR, common.C_OUTPUT_CONNECTOR):
+        reason = _fragment_reason(descs[conn], edges[conn], common.ACCUMULATOR_TYPE, acc_elements, conn)
+        if reason is not None:
+            return None, reason
+
+    # B: K-major tile in shared memory
+    if b_desc.storage != dtypes.StorageType.GPU_Shared:
+        return None, f"B must be in GPU_Shared memory (got {b_desc.storage})"
+    reason = common.tile_reason(b_desc, edges[common.B_CONNECTOR].data.subset, n, k, "B ([N, K], K-major)")
+    if reason is not None:
+        return None, reason
+
+    # A: K-major tile in shared memory or a fragment
+    a_in_registers = a_desc.storage == dtypes.StorageType.Register
+    if a_in_registers:
+        elements = common.a_fragment_elements(m, k, dtype, threads)
+        reason = _fragment_reason(a_desc, edges[common.A_CONNECTOR], dtype, elements, "A")
+        if reason is not None:
+            return None, reason
+    elif a_desc.storage == dtypes.StorageType.GPU_Shared:
+        reason = common.tile_reason(a_desc, edges[common.A_CONNECTOR].data.subset, m, k, "A ([M, K], K-major)")
+        if reason is not None:
+            return None, reason
+    else:
+        return None, f"A must be in GPU_Shared memory or a Register fragment (got {a_desc.storage})"
+
+    swizzle_a = None if a_in_registers else resolved_swizzle(node.swizzle_a, k, dtype, wgmma)
+    swizzle_b = resolved_swizzle(node.swizzle_b, k, dtype, wgmma)
+    if wgmma:
+        expected = common.wgmma_swizzle_for(k, dtype)
+        if expected is None:
+            return None, (
+                f"a row of K ({k}) {dtype.to_string()} elements ({k * dtype.bytes} bytes) must be one swizzle span "
+                "(32, 64 or 128 bytes) for warpgroup MMA"
+            )
+        for name, swizzle in (("A", swizzle_a), ("B", swizzle_b)):
+            if swizzle is not None and swizzle != expected:
+                return (
+                    None,
+                    f"the {name} tile must be swizzled with {expected.value} for warpgroup MMA (got {swizzle.value})",
+                )
+        if not common.cuda_archs_support_wgmma():
+            return None, "warpgroup MMA requires compiler.cuda.cuda_arch to be 90a"
+    return MMAOperands(m, n, k, dtype, threads, a_in_registers, swizzle_a, swizzle_b), None
+
+
+def resolved_swizzle(swizzle: MemorySwizzle | None, k: int, dtype: dtypes.typeclass, wgmma: bool) -> MemorySwizzle:
+    """The layout of a shared operand: ``swizzle`` if set, else the one warpgroup MMA needs (or none otherwise)."""
+    if swizzle is not None:
+        return MemorySwizzle(swizzle)
+    if wgmma:
+        return common.wgmma_swizzle_for(k, dtype) or MemorySwizzle.NONE
+    return MemorySwizzle.NONE
+
+
+def _fragment_reason(desc, edge, dtype: dtypes.typeclass, elements: int, name: str) -> str | None:
+    """Why the connector of ``edge`` is not a whole register fragment of ``elements`` ``dtype`` values, or None."""
+    if not isinstance(desc, Array) or desc.storage != dtypes.StorageType.Register:
+        return f"{name} must be a Register array (a fragment)"
+    if desc.dtype != dtype:
+        return f"{name} must be of type {dtype.to_string()} (got {desc.dtype.to_string()})"
+    if edge.data.subset.num_elements_exact() != elements or desc.total_size != elements:
+        return f"{name} must be a whole fragment of {elements} elements per thread (got {desc.shape})"
+    return None
 
 
 @library.node

@@ -20,7 +20,11 @@ exactly ``K`` contiguous elements. For the wgmma instructions, a row is one swiz
 
 from dataclasses import dataclass
 
-from dace import dtypes
+import dace
+from dace import data, dtypes, nodes, symbolic
+from dace.codegen.common import get_gpu_backend
+from dace.libraries.standard.nodes.copy.common import MemorySwizzle
+from dace.sdfg.scope import is_in_scope
 
 A_CONNECTOR = "_a"
 """``A`` operand: a ``GPU_Shared`` ``[M, K]`` tile or an A fragment."""
@@ -70,3 +74,147 @@ def warpgroups(block_threads: int) -> int:
 def fragments_per_warpgroup(m: int, block_threads: int) -> int:
     """How many 64-row fragments each warpgroup computes of an ``m``-row tile."""
     return m // (FRAGMENT_ROWS * warpgroups(block_threads))
+
+
+def accumulator_elements(m: int, n: int, block_threads: int) -> int:
+    """Elements per thread of the accumulator fragment of an ``[M, N]`` tile."""
+    return fragments_per_warpgroup(m, block_threads) * n // 2
+
+
+def a_fragment_elements(m: int, k: int, dtype: dtypes.typeclass, block_threads: int) -> int:
+    """Elements per thread of the A fragment of an ``[M, K]`` tile of ``dtype``."""
+    itype = INPUT_TYPES[dtype]
+    return fragments_per_warpgroup(m, block_threads) * (k // itype.k_step) * itype.a_elements
+
+
+def wgmma_swizzle_for(k: int, dtype: dtypes.typeclass) -> MemorySwizzle | None:
+    """The swizzle whose span is a row of ``K`` elements of ``dtype``, or None if there is none."""
+    span = k * dtype.bytes
+    return {32: MemorySwizzle.B32, 64: MemorySwizzle.B64, 128: MemorySwizzle.B128}.get(span)
+
+
+def cuda_archs_support_wgmma() -> bool:
+    """True if every architecture in ``compiler.cuda.cuda_arch`` is ``90a``: warpgroup MMA only exists there (not on
+    later architectures, and not without the architecture-specific ``a`` suffix). Native (empty) is not accepted,
+    since it compiles without the suffix."""
+    archs = dace.Config.get("compiler", "cuda", "cuda_arch").replace(";", ",").split(",")
+    archs = [a.strip() for a in archs if a.strip()]
+    return bool(archs) and all(a in ("90a", "sm_90a", "compute_90a") for a in archs)
+
+
+def edge_of(state: dace.SDFGState, node: nodes.Node, conn: str, out: bool = False):
+    """The edge of ``node`` at connector ``conn``, or None."""
+    edges = state.out_edges(node) if out else state.in_edges(node)
+    return next((e for e in edges if (e.src_conn if out else e.dst_conn) == conn), None)
+
+
+def kernel_scope(
+    sdfg: dace.SDFG, state: dace.SDFGState, node: nodes.Node
+) -> tuple[dace.SDFGState | None, nodes.MapEntry | None]:
+    """The ``GPU_Device`` map entry enclosing ``node`` (through nested SDFGs) and the state holding it, or Nones."""
+    while sdfg is not None:
+        sdict = state.scope_dict()
+        scope = sdict[node]
+        while scope is not None:
+            if scope.schedule == dtypes.ScheduleType.GPU_Device:
+                return state, scope
+            scope = sdict[scope]
+        if sdfg.parent is None:
+            break
+        state, node = sdfg.parent, sdfg.parent_nsdfg_node
+        sdfg = state.sdfg
+    return None, None
+
+
+def kernel_threadblock_maps(state: dace.SDFGState, entry: nodes.MapEntry) -> list[nodes.MapEntry]:
+    """The ``GPU_ThreadBlock`` maps inside the kernel of ``entry`` (in ``state``), through nested SDFGs."""
+    found = []
+
+    def visit(nodes_iter):
+        for n in nodes_iter:
+            if isinstance(n, nodes.MapEntry) and n.schedule in (
+                dtypes.ScheduleType.GPU_ThreadBlock,
+                dtypes.ScheduleType.GPU_ThreadBlock_Dynamic,
+            ):
+                found.append(n)
+            elif isinstance(n, nodes.NestedSDFG):
+                for nstate in n.sdfg.states():
+                    visit(nstate.nodes())
+
+    visit(state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes())
+    return found
+
+
+def block_threads(sdfg: dace.SDFG, state: dace.SDFGState, node: nodes.Node) -> int | None:
+    """The number of threads per block of the kernel enclosing ``node``: its ``gpu_block_size``, else the size of its
+    largest thread-block map. None outside a kernel or for a symbolic block size."""
+    kstate, entry = kernel_scope(sdfg, state, node)
+    if entry is None:
+        return None
+    if entry.map.gpu_block_size:
+        sizes = [entry.map.gpu_block_size]
+    else:
+        sizes = [m.map.range.size() for m in kernel_threadblock_maps(kstate, entry)]
+    totals = []
+    for size in sizes:
+        total = 1
+        for s in size:
+            if symbolic.issymbolic(s):
+                return None
+            total *= int(s)
+        totals.append(total)
+    return max(totals) if totals else None
+
+
+def block_level_reason(sdfg: dace.SDFG, state: dace.SDFGState, node: nodes.Node) -> str | None:
+    """Why ``node`` cannot run as a block-collective warpgroup operation, or None if it can."""
+    if not is_in_scope(sdfg, state, node, [dtypes.ScheduleType.GPU_Device]):
+        return "Must be placed inside a GPU_Device map (kernel)"
+    sub_block = [
+        dtypes.ScheduleType.GPU_ThreadBlock,
+        dtypes.ScheduleType.GPU_ThreadBlock_Dynamic,
+        dtypes.ScheduleType.GPU_Warp,
+    ]
+    if is_in_scope(sdfg, state, node, sub_block):
+        return "MMA is a thread-block-level operation and must not be nested inside a GPU_ThreadBlock or GPU_Warp map"
+    if get_gpu_backend() != "cuda":
+        return "Requires the CUDA backend"
+    kstate, entry = kernel_scope(sdfg, state, node)
+    if not kernel_threadblock_maps(kstate, entry):
+        # Without one, every point of the kernel map is a thread, not a thread block
+        return "Kernel must contain a GPU_ThreadBlock map, so that the kernel map iterates over thread blocks and not threads"
+    threads = block_threads(sdfg, state, node)
+    if threads is None:
+        return "the block size of its kernel must be a constant (set gpu_block_size)"
+    if threads % WARPGROUP_THREADS:
+        return f"the block size of its kernel ({threads}) must be a multiple of {WARPGROUP_THREADS} (a warpgroup)"
+    return None
+
+
+def tile_reason(desc: data.Data, subset, rows: int, cols: int, name: str) -> str | None:
+    """Why the region ``subset`` of ``desc`` is not a dense ``[rows, cols]`` tile with contiguous rows, or None.
+
+    Unit dimensions (e.g., the slot of a multiple-buffered array) are ignored.
+
+    :param desc: The array.
+    :param subset: The region of ``desc`` the connector sees.
+    :param rows: The expected number of rows.
+    :param cols: The expected number of contiguous elements per row.
+    :param name: The connector, for the message.
+    """
+    if not isinstance(desc, data.Array):
+        return f"{name} must be an array"
+    sizes = subset.size_exact()
+    dims = [d for d, size in enumerate(sizes) if not (not symbolic.issymbolic(size) and int(size) == 1)]
+    if len(dims) != 2:
+        return f"{name} must be a 2D tile (got a region of size {list(sizes)})"
+    try:
+        shape = [int(sizes[d]) for d in dims]
+        strides = [int(desc.strides[d]) for d in dims]
+    except TypeError:
+        return f"{name} must have a constant shape and strides"
+    if shape != [rows, cols] or strides != [cols, 1]:
+        return (
+            f"{name} must be a dense [{rows}, {cols}] tile with contiguous rows (got shape {shape}, strides {strides})"
+        )
+    return None
