@@ -20,7 +20,6 @@ from dace.codegen.targets.cpp import mangle_dace_state_struct_name, ptr, sym2cpp
 from dace.codegen.targets.cpu import hands_on_unchanged
 from dace.codegen.targets.cuda import (
     _DYNAMIC_SHARED_MEMORY_SYMBOL,
-    STATIC_SHARED_MEMORY_ALIGNMENT,
     chiplet_count,
     compute_pool_release,
     distribute_over_chiplets,
@@ -36,6 +35,7 @@ from dace.codegen.targets.cuda import (
     reset_shared_code,
     split_grid,
     splits_blocks,
+    static_shared_declaration,
 )
 from dace.codegen.targets.experimental_cuda_helpers.gpu_utils import (
     assigned_stream_expr,
@@ -958,7 +958,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         array_ctype = f"{nodedesc.dtype.ctype} *"
 
         declaration_stream.write(
-            f"__shared__ __align__({STATIC_SHARED_MEMORY_ALIGNMENT}) {nodedesc.dtype.ctype} {dataname}[{sym2cpp(arrsize)}];\n",
+            static_shared_declaration(nodedesc, dataname, arrsize),
             cfg,
             state_id,
             node,

@@ -13,6 +13,7 @@ from dace.sdfg import SDFG, infer_types
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation import pass_pipeline
 from dace.transformation.pass_pipeline import FixedPointPipeline
+from dace.transformation.passes.configure_mma_operands import ConfigureMMAOperands
 from dace.transformation.passes.insert_async_waits import InsertAsyncWaits
 from dace.transformation.passes.multiple_buffering import LowerMultipleBuffering
 from dace.transformation.passes.relax_integer_powers import RelaxIntegerPowers
@@ -333,11 +334,12 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         ppl.Pipeline([InsertMemoryEngineBulkCopies()]).apply_pass(sdfg, {})
         infer_types.infer_connector_types(sdfg)
 
-    # Lower multiple buffering into plain loops, then make memory engine loads asynchronous by placing their waits
-    # (pipelined on per-slot barriers in the lowered loops). Must happen after the copies are explicit and their
-    # implementations chosen, because this decides whether a staged copy can be asynchronous. Must happen before
-    # expansion, which reads the waits.
-    async_passes = [InsertAsyncWaits()]
+    # Lower multiple buffering into plain loops, lay out the shared operands of warpgroup MMAs (the swizzle of the
+    # copies filling them), then make memory engine loads and MMAs asynchronous by placing their waits (pipelined on
+    # per-slot barriers in the lowered loops). Must happen after the copies are explicit and their implementations
+    # chosen, because this decides whether a staged copy can be asynchronous. Must happen before expansion, which
+    # reads the waits.
+    async_passes = [ConfigureMMAOperands(), InsertAsyncWaits()]
     if any(
         isinstance(cfg, LoopRegion) and cfg.pipeline_depth >= 2 for cfg in sdfg.all_control_flow_regions(recursive=True)
     ):
