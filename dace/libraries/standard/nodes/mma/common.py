@@ -250,3 +250,12 @@ def tile_reason(desc: data.Data, subset, rows: int, cols: int, name: str) -> str
             f"{name} must be a dense [{rows}, {cols}] tile with contiguous rows (got shape {shape}, strides {strides})"
         )
     return None
+
+
+def outer_desc(state: dace.SDFGState, edge, out: bool = False) -> tuple[str, data.Data]:
+    """Name and descriptor of the container at the outer end of ``edge`` (through scopes, in its SDFG)."""
+    path = state.memlet_path(edge)
+    an = path[-1].dst if out else path[0].src
+    if not isinstance(an, nodes.AccessNode):
+        raise ValueError(f"{edge} does not connect to an access node")
+    return an.data, state.sdfg.arrays[an.data]
