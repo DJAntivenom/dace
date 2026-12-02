@@ -18,6 +18,7 @@ exactly ``K`` contiguous elements. For the wgmma instructions, a row is one swiz
 128 bytes) and the tile is swizzled as the memory engine writes it (``MemorySwizzle``).
 """
 
+import enum
 from dataclasses import dataclass
 
 import dace
@@ -66,6 +67,15 @@ INPUT_TYPES = {
     dtypes.float32: InputType(ptx="tf32", k_step=8, a_elements=4),
 }
 """Supported operand types."""
+
+
+class FragmentRole(enum.Enum):
+    """What an ``MMAFragmentCopy`` moves."""
+
+    ACCUMULATOR = "accumulator"
+    """The ``[M, N]`` accumulator (``C``), in either direction"""
+    A = "a"
+    """The ``[M, K]`` ``A`` operand, from a tile into registers"""
 
 
 def input_type(dtype: dtypes.typeclass) -> InputType | None:
