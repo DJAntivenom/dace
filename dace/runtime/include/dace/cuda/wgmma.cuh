@@ -164,18 +164,31 @@ __device__ __forceinline__ detail::Coordinate a_coord(int e) {
 #endif  // __CUDACC__
 
 /// Element offset of (``row``, ``col``) in a K-major tile whose rows are
-/// ``SpanBytes`` bytes long and swizzled as the memory engine writes them:
+/// ``sizzle_bytes`` bytes long and swizzled as the memory engine writes them:
 /// address bits ``[4, 4 + log2(SpanBytes / 16))`` are XORed with the bits
-/// from bit 7 up (CUTLASS ``Swizzle<log2(SpanBytes / 16), 4, 3>``).
-/// ``SpanBytes == 0`` means unswizzled rows of ``row_elements`` elements.
+/// from bit 7 up.
 template <int swizzle_bytes, typename T>
 __host__ __device__ __forceinline__ int swizzled_offset(int row, int col,
                                                         int row_elements) {
   if (swizzle_bytes == 0) {
     return row * row_elements + col;
   }
+  static constexpr auto mask = [&]() constexpr {
+    static constexpr auto swizzle = detail::bytes_to_swizzle(swizzle_bytes);
+    switch (swizzle) {
+      case detail::SwizzleLayout::NO_SWIZZLE:
+        return 0;
+      case detail::SwizzleLayout::SWIZZLE_32B:
+        return 0x10;
+      case detail::SwizzleLayout::SWIZZLE_64B:
+        return 0x30;
+      case detail::SwizzleLayout::SWIZZLE_128B:
+        return 0x70;
+    }
+  }();
+
   const int bytes = row * swizzle_bytes + col * static_cast<int>(sizeof(T));
-  const int swizzled = bytes ^ (((bytes >> 7) & (swizzle_bytes / 16 - 1)) << 4);
+  const int swizzled = bytes ^ ((bytes >> 3) & mask);
   return swizzled / static_cast<int>(sizeof(T));
 }
 

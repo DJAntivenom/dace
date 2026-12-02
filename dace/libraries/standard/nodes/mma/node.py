@@ -156,6 +156,129 @@ def _fragment_reason(desc, edge, dtype: dtypes.typeclass, elements: int, name: s
     return None
 
 
+def _instruction(ops: MMAOperands, width: int, acc_base: int, a_operand: list[str], desc_b: str) -> str:
+    """One ``wgmma.mma_async`` instruction as inline PTX.
+
+    :param ops: The operands of the MMA.
+    :param width: N of the instruction.
+    :param acc_base: First accumulator register (index into ``_c``).
+    :param a_operand: The A descriptor expression, or the four A register expressions.
+    :param desc_b: The B descriptor expression.
+    """
+    itype = ops.itype
+    acc = width // 2
+    outputs = [f'"+f"({common.C_OUTPUT_CONNECTOR}[{acc_base + j}])' for j in range(acc)]
+    if ops.a_in_registers:
+        inputs = [f'"r"({expr})' for expr in a_operand]
+        a_text = "{" + ", ".join(f"%{acc + i}" for i in range(4)) + "}"
+        nxt = acc + 4
+    else:
+        inputs = [f'"l"({a_operand[0]})']
+        a_text = f"%{acc}"
+        nxt = acc + 1
+    inputs += [f'"l"({desc_b})', '"r"(1)']
+    b_text, scale = f"%{nxt}", f"%{nxt + 1}"
+    # Immediate scales of A and B, then the transposes (f16 only; tf32 operands are always K-major)
+    tail = "1, 1"
+    if itype.ptx == "f16":
+        tail += ", 0" if ops.a_in_registers else ", 0, 0"
+    d_text = "{" + ", ".join(f"%{j}" for j in range(acc)) + "}"
+    name = f"wgmma.mma_async.sync.aligned.m64n{width}k{itype.k_step}.f32.{itype.ptx}.{itype.ptx}"
+    lines = [
+        "asm volatile(",
+        '    "{\\n"',
+        '    ".reg .pred p;\\n"',
+        f'    "setp.ne.b32 p, {scale}, 0;\\n"',
+        f'    "{name} "',
+        f'    "{d_text}, "',
+        f'    "{a_text}, {b_text}, p, {tail};\\n"',
+        '    "}\\n"',
+        "    : " + ", ".join(outputs),
+        "    : " + ", ".join(inputs) + ");",
+    ]
+    return "\n".join(lines)
+
+
+A_REGISTERS = "__a_regs"
+"""The 32-bit registers the A fragment is packed into before the MMA (four per instruction step)."""
+
+
+def _a_register_packing(ops: MMAOperands) -> list[str]:
+    """Pack the A fragment into 32-bit registers (two halves or one tf32 value each) and fence them: the packing must
+    happen before ``wgmma.fence``."""
+    count = ops.fragments * ops.k_steps * 4
+    a = common.A_CONNECTOR
+    if ops.itype.ptx == "f16":
+        value = f"reinterpret_cast<const uint32_t *>({a})[__i]"
+    else:
+        value = f"__float_as_uint({a}[__i])"
+    return [
+        f"uint32_t {A_REGISTERS}[{count}];",
+        "DACE_UNROLL",
+        f"for (int __i = 0; __i < {count}; ++__i) {{",
+        f"    {A_REGISTERS}[__i] = {value};",
+        f"    dace::cuda::wgmma::fence_operand({A_REGISTERS}[__i]);",
+        "}",
+    ]
+
+
+def wgmma_code(node: "MMA", ops: MMAOperands, wait: bool) -> str:
+    """The device code of the ``wgmma`` expansion.
+
+    :param node: The MMA node.
+    :param ops: Its operands.
+    :param wait: Wait for the MMA to complete before returning (otherwise an ``MMAWait`` does).
+    """
+    acc = common.accumulator_elements(ops.m, ops.n, ops.block_threads)
+    c = common.C_OUTPUT_CONNECTOR
+    lines = ["const int __wg = dace::cuda::wgmma::warpgroup_index();"]
+    if node.proxy_fence:
+        # Threads wrote the shared operands: make their writes visible to the async proxy before any MMA reads them
+        lines += ["dace::cuda::wgmma::fence_proxy_async_shared();", "__syncthreads();"]
+    lines.append("#ifdef DACE_WGMMA_ENABLED")
+    if ops.a_in_registers:
+        lines += _a_register_packing(ops)
+    lines += [
+        "DACE_UNROLL",
+        f"for (int __i = 0; __i < {acc}; ++__i) dace::cuda::wgmma::fence_operand({c}[__i]);",
+        "dace::cuda::wgmma::fence();",
+    ]
+    span_a = common.swizzle_span_template(ops.swizzle_a)
+    span_b = common.swizzle_span_template(ops.swizzle_b)
+    k_step = ops.itype.k_step  # Elements along K per instruction
+    for s in range(ops.fragments):
+        row0 = f"(__wg * {ops.fragments} + {s}) * {common.FRAGMENT_ROWS}"
+        for n0, width in common.instruction_n_splits(ops.n):
+            acc_base = s * (ops.n // 2) + n0 // 2
+            for ks in range(ops.k_steps):
+                if ops.a_in_registers:
+                    base = (s * ops.k_steps + ks) * 4
+                    a_operand = [f"{A_REGISTERS}[{base + r}]" for r in range(4)]
+                else:
+                    a_operand = [
+                        f"dace::cuda::wgmma::make_smem_desc<{span_a}>({common.A_CONNECTOR} + {row0} * {ops.k} + "
+                        f"{ks * k_step})"
+                    ]
+                desc_b = (
+                    f"dace::cuda::wgmma::make_smem_desc<{span_b}>({common.B_CONNECTOR} + {n0 * ops.k + ks * k_step})"
+                )
+                lines.append(_instruction(ops, width, acc_base, a_operand, desc_b))
+    lines.append("dace::cuda::wgmma::commit_group();")
+    if wait:
+        # Without an MMAWait, the accumulator is only ready after this one
+        lines += [
+            "dace::cuda::wgmma::wait_group<0>();",
+            "DACE_UNROLL",
+            f"for (int __i = 0; __i < {acc}; ++__i) dace::cuda::wgmma::fence_operand({c}[__i]);",
+        ]
+    lines += [
+        "#else",
+        "dace::cuda::wgmma::unsupported();",
+        "#endif",
+    ]
+    return "\n".join(lines)
+
+
 def pure_code(ops: MMAOperands) -> str:
     """The device code of the ``pure`` expansion: every thread computes its own accumulator elements in the
     fragment layout of the warpgroup MMA instructions, reading A and B from shared memory (or gathering A from the
@@ -221,6 +344,26 @@ def _tasklet(node: "MMA", ops: MMAOperands, code: str) -> nodes.Tasklet:
 
 
 @library.expansion
+class ExpandMMAWarpgroup(ExpandTransformation):
+    """Hopper warpgroup MMA: every warpgroup issues ``wgmma.mma_async`` instructions for its subtiles into its
+    accumulator fragments and commits them as one group.
+
+    If ``asynchronous`` is set and ``InsertAsyncWaits`` placed an ``MMAWait`` after the node (it wires the accumulator
+    through the wait), the expansion only issues the MMA. Otherwise, it waits for it before returning.
+    """
+
+    environments = [WarpgroupMMA]
+
+    @staticmethod
+    def expansion(node: "MMA", parent_state: SDFGState, parent_sdfg: SDFG) -> nodes.Tasklet:
+        ops, reason = mma_operands(node, parent_state, wgmma=True)
+        if reason is not None:
+            raise ValueError(f"Cannot expand {node.label} with warpgroup MMA: {reason}")
+        wait = not (node.asynchronous and node.wait_placed)
+        return _tasklet(node, ops, wgmma_code(node, ops, wait))
+
+
+@library.expansion
 class ExpandMMAPure(ExpandTransformation):
     """Reference implementation in plain CUDA, on any GPU: every thread computes its accumulator elements in the
     fragment layout of the warpgroup MMA, so fragments can be exchanged with the ``wgmma`` expansion."""
@@ -245,11 +388,13 @@ class MMA(nodes.LibraryNode):
     fragment. See :mod:`dace.libraries.standard.nodes.mma.common` for the layouts.
 
     Implementations:
+    - ``wgmma`` (default): Hopper warpgroup MMA (``sm_90a``). The shared tiles must be swizzled with the span of a
+      row.
     - ``pure``: plain CUDA on any GPU, for unswizzled or swizzled tiles.
     """
 
-    implementations = {"pure": ExpandMMAPure}
-    default_implementation = "pure"
+    implementations = {"wgmma": ExpandMMAWarpgroup, "pure": ExpandMMAPure}
+    default_implementation = "wgmma"
 
     shape = properties.ListProperty(element_type=int, default=[64, 64, 16], desc="Tile shape [M, N, K].")
     swizzle_a = properties.EnumProperty(

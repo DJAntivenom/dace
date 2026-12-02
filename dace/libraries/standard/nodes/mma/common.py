@@ -35,10 +35,15 @@ C_INPUT_CONNECTOR = "_cin"
 C_OUTPUT_CONNECTOR = "_c"
 """The accumulator fragment after the MMA (wired to the same container as ``_cin``)."""
 
+FRAGMENT_INPUT_CONNECTOR = "_in"
+FRAGMENT_OUTPUT_CONNECTOR = "_out"
+
 WARPGROUP_THREADS = 128
 """Threads that execute one warpgroup MMA instruction together."""
 FRAGMENT_ROWS = 64
 """Rows (M) of the fragment one warpgroup MMA instruction computes."""
+MAX_INSTRUCTION_N = 256
+"""Largest N of one warpgroup MMA instruction."""
 ACCUMULATOR_TYPE = dtypes.float32
 """Type of the accumulator fragment."""
 
@@ -87,6 +92,16 @@ def a_fragment_elements(m: int, k: int, dtype: dtypes.typeclass, block_threads: 
     """Elements per thread of the A fragment of an ``[M, K]`` tile of ``dtype``."""
     itype = INPUT_TYPES[dtype]
     return fragments_per_warpgroup(m, block_threads) * (k // itype.k_step) * itype.a_elements
+
+
+def instruction_n_splits(n: int) -> list[tuple[int, int]]:
+    """``(n0, width)`` of the instructions covering ``n`` columns, each at most ``MAX_INSTRUCTION_N`` wide."""
+    splits, n0 = [], 0
+    while n0 < n:
+        width = min(MAX_INSTRUCTION_N, n - n0)
+        splits.append((n0, width))
+        n0 += width
+    return splits
 
 
 def wgmma_swizzle_for(k: int, dtype: dtypes.typeclass) -> MemorySwizzle | None:
