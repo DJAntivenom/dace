@@ -45,6 +45,7 @@ class GPUCodegenPreprocessPipeline(Pipeline):
                                      ``compiler.cuda.memory_engine_copies``.
         """
         # Local imports: avoid circular import in ``dace.transformation`` package init.
+        from dace.transformation.passes.configure_mma_operands import ConfigureMMAOperands
         from dace.transformation.passes.demote_kernel_internal_arrays_to_scalars import (
             DemoteKernelInternalArraysToScalars,
         )
@@ -73,14 +74,17 @@ class GPUCodegenPreprocessPipeline(Pipeline):
         #   * ReinferConnectorTypes last -- earlier passes mutate NestedSDFG connector descriptors.
         #   * InsertMemoryEngineBulkCopies (optional) between InsertExplicitCopies, which creates the copy
         #     nodes, and ExpandLibraryNodes; before AddThreadBlockMaps, whose thread-block map would enclose
-        #     the copies, which the memory engine rejects. InsertAsyncWaits right after it, before expansion.
+        #     the copies, which the memory engine rejects. ConfigureMMAOperands (swizzles of the copies filling
+        #     MMA operands) and InsertAsyncWaits right after it, before expansion.
         strategy = AutoGPUStreamScheduler(synchronize_on_exit=Config.get("compiler", "cuda", "synchronize_on_exit"))
         scalar_promotion = PromoteScalarOutputsToArrays()
         scalar_promotion.gpu = True
         if memory_engine_copies is None:
             memory_engine_copies = Config.get_bool("compiler", "cuda", "memory_engine_copies")
         # Memory engine loads are asynchronous by default: Their waits are placed before expansion
-        copy_selection = [InsertMemoryEngineBulkCopies(), InsertAsyncWaits()] if memory_engine_copies else []
+        copy_selection = (
+            [InsertMemoryEngineBulkCopies(), ConfigureMMAOperands(), InsertAsyncWaits()] if memory_engine_copies else []
+        )
         super().__init__(
             [
                 InferDefaultSchedulesAndStorages(),
