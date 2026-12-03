@@ -1152,10 +1152,9 @@ def get_view_edge(state: SDFGState, view: nd.AccessNode) -> gr.MultiConnectorEdg
     :see: ``dace.data.View``
     """
 
-    in_edges = state.in_edges(view)
-    # We should ignore empty synchronization edges
-    in_edges = [e for e in in_edges if not e.data.is_empty()]
-    out_edges = state.out_edges(view)
+    # We should ignore empty synchronization edges, in both directions (e.g., an edge ordering a barrier after a view)
+    in_edges = [e for e in state.in_edges(view) if not e.data.is_empty()]
+    out_edges = [e for e in state.out_edges(view) if not e.data.is_empty()]
 
     # Invalid case: No data to view
     if len(in_edges) == 0 and len(out_edges) == 0:
