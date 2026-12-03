@@ -61,7 +61,7 @@ class CopyLibraryNode(nodes.LibraryNode):
         default=MemorySwizzle.NONE,
         category="Memory",
         desc="Layout of the tile a MemoryEngineBulk copy writes to (or reads from) shared memory. Other "
-        "implementations only support ``NONE``.",
+        "implementations only support ``NONE``. ``ConfigureMMAOperands`` sets it for the operands of warpgroup MMA.",
     )
 
     def __init__(self, name, *args, sync=True, asynchronous=True, swizzle=MemorySwizzle.NONE, **kwargs):
