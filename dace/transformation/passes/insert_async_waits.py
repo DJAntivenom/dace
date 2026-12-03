@@ -26,12 +26,20 @@ copy of a stage and invalidated after the epilogue:
 Tile ``n`` is the ``n / D``-th use of slot ``n % D``, hence the parity. Re-initializing the barriers every time the
 loop starts keeps the parities right when the loop runs more than once in a kernel.
 
+**Warpgroup MMA.** An asynchronous ``MMA`` (``wgmma`` implementation) only issues its instructions, while an ``MMAWait``
+completes it. In the consume regions of a lowered loop, an MMA reading staged buffers is waited for right before the
+slot-reuse barrier of the next main loop iteration (which refills the slot it read) and after the epilogue, so it
+overlaps with the rest of its iteration. This needs its accumulator to be used only by MMAs inside the loop. Any other
+MMA passes its accumulator through a wait right after it, in its own state: MMAs of a state issue before any of their
+waits, and nothing in a later state sees the MMA unfinished.
+
 A loop with an asynchronous memory engine load that does not qualify for parity mode (another staged copy is not async,
 or a slot is not 128-byte aligned) warns and leaves its copies to token mode, which is correct but waits right after
 the copy, since its readers are in another region. A loop without any such load (plain copies, or
 ``asynchronous=False``) stays synchronous without a warning.
 """
 
+import copy
 import warnings
 from typing import Any
 
@@ -47,10 +55,20 @@ from dace.libraries.standard.nodes.copy.common import (
     build_mbarrier_array_inval_code,
     memory_engine_bulk_reason,
     memory_engine_geometry,
+    required_shared_alignment,
 )
 from dace.libraries.standard.nodes.copy.expansions.memory_engine_bulk import add_memory_engine_barrier
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.libraries.standard.nodes.memory_engine_wait import BARRIER_INPUT_NAME, TOKEN_INPUT_NAME, MemoryEngineWait
+from dace.libraries.standard.nodes.mma.common import (
+    A_CONNECTOR,
+    B_CONNECTOR,
+    C_OUTPUT_CONNECTOR,
+    FRAGMENT_INPUT_CONNECTOR,
+    FRAGMENT_OUTPUT_CONNECTOR,
+)
+from dace.libraries.standard.nodes.mma.node import MMA
+from dace.libraries.standard.nodes.mma.wait import MMAWait
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.sdfg import nodes
 from dace.sdfg.state import ControlFlowRegion
@@ -112,7 +130,21 @@ class InsertAsyncWaits(ppl.Pass):
                     _issue_before_waits(state, waits)
                 token += len(waits)
 
-        result = {name: count for name, count in (("parity", parity), ("token", token)) if count}
+        # Warpgroup MMAs: deferred to the slot reuse of a pipelined loop, or waited for in their own state
+        mma_pipelined = sum(_insert_pipelined_mma_waits(loop) for loop in lowered)
+        mma = 0
+        for nsdfg in sdfg.all_sdfgs_recursive():
+            for state in nsdfg.states():
+                candidates = [n for n in state.nodes() if isinstance(n, MMA) and is_async_mma_candidate(n, state)]
+                waits = [_insert_local_mma_wait(state, node) for node in candidates]
+                for wait, issuer in waits:
+                    for other in candidates:
+                        if other is not issuer and not _reaches(state, wait, other):
+                            state.add_nedge(other, wait, Memlet())
+                mma += len(waits)
+
+        counts = (("parity", parity), ("token", token), ("mma_pipelined", mma_pipelined), ("mma", mma))
+        result = {name: count for name, count in counts if count}
         return result or None
 
 
@@ -130,6 +162,111 @@ def is_async_candidate(node: CopyLibraryNode, state: SDFGState) -> bool:
     if reason is not None or not geometry.is_load:
         return False
     return memory_engine_bulk_reason(node, state) is None
+
+
+def is_async_mma_candidate(node: MMA, state: SDFGState) -> bool:
+    """Whether ``node`` is an asynchronous warpgroup MMA whose waits are not placed yet.
+
+    :param node: The MMA node.
+    :param state: The state holding ``node``.
+    """
+    if node.implementation not in (None, "wgmma") or not node.asynchronous or node.wait_placed:
+        return False
+    out = next((e for e in state.out_edges(node) if e.src_conn == C_OUTPUT_CONNECTOR), None)
+    return out is not None and isinstance(out.dst, nodes.AccessNode)
+
+
+def _insert_local_mma_wait(state: SDFGState, node: MMA) -> tuple[MMAWait, MMA]:
+    """Pass the accumulator fragment of ``node`` through an ``MMAWait`` right after it, which orders every reader of
+    the fragment after the wait. Being in the same state, the wait also completes before anything in a later state
+    overwrites the shared operands.
+
+    :return: The wait and ``node``.
+    """
+    out = next(e for e in state.out_edges(node) if e.src_conn == C_OUTPUT_CONNECTOR)
+    issued = state.add_access(out.dst.data)
+    wait = MMAWait(f"{node.label}_wait", fragment=True)
+    state.add_node(wait)
+    state.remove_edge(out)
+    state.add_edge(node, C_OUTPUT_CONNECTOR, issued, None, copy.deepcopy(out.data))
+    state.add_edge(issued, None, wait, FRAGMENT_INPUT_CONNECTOR, copy.deepcopy(out.data))
+    state.add_edge(wait, FRAGMENT_OUTPUT_CONNECTOR, out.dst, out.dst_conn, copy.deepcopy(out.data))
+    node.wait_placed = True
+    return wait, node
+
+
+def _states(region: ControlFlowRegion) -> list[SDFGState]:
+    """The states of ``region``, also inside its nested control flow regions (not inside nested SDFGs)."""
+    return [b for b in region.all_control_flow_blocks(recursive=True) if isinstance(b, SDFGState)]
+
+
+def _pipelined_mmas(loop: LoweredLoop) -> list[MMA] | None:
+    """The asynchronous MMAs of the consume regions of ``loop`` that read its staged buffers, if their waits can be
+    deferred to the slot reuse of the next iteration: their accumulators are only used by MMAs inside the loop.
+    None if any such MMA has other users in the loop."""
+    staged = {buffer.name for buffer in loop.staged}
+    mmas, accumulators = [], set()
+    for region, _ in loop.consume_regions:
+        for state in _states(region):
+            for node in state.nodes():
+                if not isinstance(node, MMA) or not is_async_mma_candidate(node, state):
+                    continue
+                operands = {e.data.data for e in state.in_edges(node) if e.dst_conn in (A_CONNECTOR, B_CONNECTOR)}
+                if operands & staged:
+                    mmas.append(node)
+                    accumulators.add(
+                        next(e for e in state.out_edges(node) if e.src_conn == C_OUTPUT_CONNECTOR).data.data
+                    )
+    if not mmas:
+        return []
+    for block in (loop.main, loop.epilogue):
+        for state in _states(block):
+            for an in state.data_nodes():
+                if an.data not in accumulators:
+                    continue
+                users = [e.dst for e in state.out_edges(an)] + [e.src for e in state.in_edges(an)]
+                if any(not isinstance(user, MMA) for user in users):
+                    return None
+    return mmas
+
+
+def _insert_pipelined_mma_waits(loop: LoweredLoop) -> int:
+    """Defer the waits of the MMAs consuming the staged buffers of ``loop`` to where their slot is reused: before the
+    slot-reuse barrier at the start of the next main loop iteration (which refills the slot the previous iteration's
+    MMA read), and after the epilogue, where the accumulators are read.
+
+    :return: The number of MMAs pipelined.
+    """
+    mmas = _pipelined_mmas(loop)
+    if not mmas or loop.war_barrier is None:
+        return 0
+    state = loop.war_barrier
+    wait = MMAWait(f"{loop.label}_mma_slot_wait")
+    state.add_node(wait)
+    for barrier in [n for n in state.nodes() if isinstance(n, Sync)]:
+        state.add_nedge(wait, barrier, Memlet())
+
+    sdfg = loop.main.sdfg
+    parent = loop.epilogue.parent_graph
+    after = parent.add_state_after(loop.epilogue, f"{loop.label}_mma_wait")
+    accumulators = sorted(
+        {
+            next(e for e in st.out_edges(n) if e.src_conn == C_OUTPUT_CONNECTOR).data.data
+            for region, _ in loop.consume_regions
+            for st in _states(region)
+            for n in st.nodes()
+            if n in mmas
+        }
+    )
+    for name in accumulators:
+        memlet = Memlet.from_array(name, sdfg.arrays[name])
+        wait = MMAWait(f"{loop.label}_{name}_wait", fragment=True)
+        after.add_node(wait)
+        after.add_edge(after.add_access(name), None, wait, FRAGMENT_INPUT_CONNECTOR, memlet)
+        after.add_edge(wait, FRAGMENT_OUTPUT_CONNECTOR, after.add_access(name), None, copy.deepcopy(memlet))
+    for node in mmas:
+        node.wait_placed = True
+    return len(mmas)
 
 
 def _staged_writers(region: ControlFlowRegion, staged: set[str]) -> list[tuple[SDFGState, nodes.Node]]:
@@ -164,13 +301,25 @@ def parity_mode_reason(loop: LoweredLoop) -> str | None:
     for name in sorted(staged):
         desc = sdfg.arrays[name]
         slot_bytes = desc.strides[0] * desc.dtype.bytes
-        if symbolic.issymbolic(slot_bytes, sdfg.constants) or int(slot_bytes) % MEMORY_ENGINE_SHARED_ALIGNMENT:
-            return f"a slot of {name} is {slot_bytes} bytes, not a multiple of {MEMORY_ENGINE_SHARED_ALIGNMENT}"
+        alignment = _slot_alignment(loop, name)
+        if symbolic.issymbolic(slot_bytes, sdfg.constants) or int(slot_bytes) % alignment:
+            return f"a slot of {name} is {slot_bytes} bytes, not a multiple of {alignment}"
     for region, _ in loop.produce_regions:
         for state, writer in _staged_writers(region, staged):
             if not isinstance(writer, CopyLibraryNode) or not is_async_candidate(writer, state):
                 return f"{writer} in {state} is not an asynchronous memory engine load"
     return None
+
+
+def _slot_alignment(loop: LoweredLoop, name: str) -> int:
+    """The byte alignment every slot of the staged buffer ``name`` needs: that of the most demanding swizzle any
+    memory engine copy of ``loop`` writes it with."""
+    alignment = MEMORY_ENGINE_SHARED_ALIGNMENT
+    for region, _ in loop.produce_regions:
+        for _, writer in _staged_writers(region, {name}):
+            if isinstance(writer, CopyLibraryNode):
+                alignment = max(alignment, required_shared_alignment(writer.swizzle))
+    return alignment
 
 
 def _subset(index) -> subsets.Range:
