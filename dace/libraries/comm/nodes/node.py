@@ -403,8 +403,7 @@ class NcclExpansion(ExpandTransformation):
 
     environments = [environments.nccl.NCCL]
 
-    @staticmethod
-    def postprocessing(sdfg, state, expansion):
+    def postprocessing(self, sdfg, state, expansion):
         if "_comm" not in expansion.in_connectors:
             expansion.environments = set(expansion.environments) | {environments.mpi.MPI.full_class_path()}
 
