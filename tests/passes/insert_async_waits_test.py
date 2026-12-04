@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """``InsertAsyncWaits``: the waits that make memory engine (TMA) loads asynchronous.
 
-Needs no GPU: ``compiler.cuda.cuda_arch`` is pinned to 90 so the memory engine is accepted.
+Needs no GPU: ``compiler.cuda.cuda_arch`` is pinned to 90a so the memory engine and warpgroup MMA are accepted.
 """
 
 import contextlib
@@ -11,16 +11,20 @@ import pytest
 import dace
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.libraries.standard.nodes.memory_engine_wait import BARRIER_INPUT_NAME, TOKEN_INPUT_NAME, MemoryEngineWait
+from dace.libraries.standard.nodes.mma import MMA, MMAWait
 from dace.libraries.standard.nodes.sync import Sync
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.configure_mma_operands import ConfigureMMAOperands
 from dace.transformation.passes.insert_async_waits import InsertAsyncWaits
 from dace.transformation.passes.multiple_buffering import LowerMultipleBuffering
+from tests.library.mma.mma_node_test import mma_gemm_sdfg, mma_tile_sdfg
 from tests.passes.multiple_buffering.multiple_buffering_tma_test import tma_tiled_add, tma_tiled_gemm
 
 
 @contextlib.contextmanager
 def hopper():
-    with dace.config.set_temporary("compiler", "cuda", "cuda_arch", value="90"):
+    # 90a: accepted by the memory engine and required by warpgroup MMA
+    with dace.config.set_temporary("compiler", "cuda", "cuda_arch", value="90a"):
         yield
 
 
@@ -188,6 +192,85 @@ def test_serialization():
     assert before == after and len(after) == 2
 
 
+def _mma_waits(sdfg: dace.SDFG) -> list:
+    return _nodes(sdfg, MMAWait)
+
+
+def test_mma_local_wait():
+    """Outside a pipelined loop, the accumulator of an asynchronous MMA passes through a wait right after it, so its
+    store follows the wait."""
+    sdfg = mma_tile_sdfg(64, 64, 64)
+    with hopper():
+        result = InsertAsyncWaits().apply_pass(sdfg, {})
+    assert result["mma"] == 1
+    ((mma, state),) = _nodes(sdfg, MMA)
+    ((wait, wstate),) = _mma_waits(sdfg)
+    assert mma.wait_placed and wstate is state and wait.pending == 0
+    issued = _edge(state, mma, "_c", incoming=False).dst
+    assert _edge(state, wait, "_in").src is issued
+    waited = _edge(state, wait, "_out", incoming=False).dst
+    assert [type(e.dst).__name__ for e in state.out_edges(waited)] == ["MMAFragmentCopy"]
+    # Idempotent: the MMA is marked
+    with hopper():
+        again = InsertAsyncWaits().apply_pass(sdfg, {})
+    assert again is None or "mma" not in again
+    assert len(_mma_waits(sdfg)) == 1
+
+
+def test_mma_synchronous_and_pure_are_left_alone():
+    for kwargs in ({"asynchronous": False}, {"implementation": "pure"}):
+        sdfg = mma_tile_sdfg(64, 64, 64, **kwargs)
+        with hopper():
+            InsertAsyncWaits().apply_pass(sdfg, {})
+        assert not _mma_waits(sdfg)
+        ((mma, _),) = _nodes(sdfg, MMA)
+        assert not mma.wait_placed
+
+
+@pytest.mark.parametrize("depth", [2, 3])
+def test_mma_pipelined_waits(depth):
+    """In a pipelined loop, the MMA is waited for before the slot-reuse barrier of the next iteration and once after
+    the epilogue (passing the accumulator through), not in its own iteration."""
+    sdfg = mma_gemm_sdfg(depth)
+    with hopper():
+        results = ppl.Pipeline([LowerMultipleBuffering(), ConfigureMMAOperands(), InsertAsyncWaits()]).apply_pass(
+            sdfg, {}
+        )
+    assert results["InsertAsyncWaits"]["mma_pipelined"] == 2  # Main loop and epilogue
+    assert "mma" not in results["InsertAsyncWaits"]
+    (loop,) = results["LowerMultipleBuffering"]
+    waits = _mma_waits(sdfg)
+    assert len(waits) == 2
+    slot_wait = [(w, s) for w, s in waits if s is loop.war_barrier]
+    assert len(slot_wait) == 1
+    wait, state = slot_wait[0]
+    (barrier,) = [n for n in state.nodes() if isinstance(n, Sync)]
+    assert state.edges_between(wait, barrier)
+    (after,) = [s for w, s in waits if s is not loop.war_barrier]
+    assert loop.epilogue.parent_graph.out_edges(loop.epilogue)[0].dst is after
+    (wait,) = [w for w, s in waits if s is after]
+    assert _edge(after, wait, "_in").data.data == "acc"
+    assert all(m.wait_placed for m, _ in _nodes(sdfg, MMA))
+
+
+def test_mma_pipelined_accumulator_read_in_loop_waits_locally():
+    """If the loop reads the accumulator besides the MMA, the wait cannot be deferred: it follows the MMA."""
+    sdfg = mma_gemm_sdfg(2)
+    inner = next(s for s in sdfg.all_sdfgs_recursive() if "acc" in s.arrays)
+    body = next(s for s in inner.states() if s.label == "body")
+    acc = next(n for n in body.data_nodes() if n.data == "acc" and body.in_degree(n) == 1)
+    probe = body.add_tasklet(
+        "probe", {"x": dace.pointer(dace.float32)}, {}, "", language=dace.Language.CPP, side_effects=True
+    )
+    body.add_edge(acc, None, probe, "x", dace.Memlet("acc[0:32]"))
+    with hopper():
+        results = ppl.Pipeline([LowerMultipleBuffering(), ConfigureMMAOperands(), InsertAsyncWaits()]).apply_pass(
+            sdfg, {}
+        )
+    assert results["InsertAsyncWaits"].get("mma_pipelined", 0) == 0
+    assert results["InsertAsyncWaits"]["mma"] == 2
+
+
 if __name__ == "__main__":
     test_token_mode()
     test_copies_of_a_state_issue_before_any_wait()
@@ -200,3 +283,8 @@ if __name__ == "__main__":
     test_without_lowering_results_waits_by_token()
     test_plain_copies_are_not_pipelined_and_do_not_warn()
     test_serialization()
+    test_mma_local_wait()
+    test_mma_synchronous_and_pure_are_left_alone()
+    for depth in (2, 3):
+        test_mma_pipelined_waits(depth)
+    test_mma_pipelined_accumulator_read_in_loop_waits_locally()
