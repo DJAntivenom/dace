@@ -14,9 +14,15 @@ import pytest
 import dace
 from dace import symbolic
 from dace.codegen import common
+from dace.libraries.standard.environments.wgmma import WarpgroupMMA
 from dace.libraries.standard.helper import collapse_shape_and_strides
 from dace.libraries.standard.nodes.copy import CopyLibraryNode, select_copy_implementation
-from dace.libraries.standard.nodes.copy.common import _make_expansion_sdfg, cuda2d_pitch_params
+from dace.libraries.standard.nodes.copy.common import (
+    MemorySwizzle,
+    _make_expansion_sdfg,
+    cuda2d_pitch_params,
+    swizzle_bytes,
+)
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.sdfg.graph import SubgraphView
 from dace.transformation.subgraph import GPUPersistentKernel
@@ -2689,6 +2695,92 @@ def test_memory_engine_copy(kernel, dtype):
     cp.testing.assert_array_equal(expected(A), B)
 
 
+def _make_memory_engine_swizzled_load(dtype, swizzle: MemorySwizzle, rows: int = 64) -> dace.SDFG:
+    """``B = A`` for ``A, B: [R, W]`` where each row is one swizzle span (``W * itemsize`` bytes): every thread block
+    loads ``rows`` rows with a swizzled memory engine copy and its threads read them back through
+    ``dace::cuda::wgmma::swizzled_offset``, which must undo the swizzle."""
+    span = swizzle_bytes(swizzle) or 16
+    width = span // dtype.bytes
+    sdfg = dace.SDFG(f"tma_swizzled_load_{dtype.to_string()}_{swizzle.value}")
+    sdfg.add_array("A", ["R", width], dtype, dace.StorageType.GPU_Global)
+    sdfg.add_array("B", ["R", width], dtype, dace.StorageType.GPU_Global)
+    sdfg.add_array("shmem", [rows, width], dtype, dace.StorageType.GPU_Shared, transient=True)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("device", {"bi": f"0:R:{rows}"}, schedule=dace.ScheduleType.GPU_Device)
+    shmem = state.add_access("shmem")
+    copy_node = _add_tma_copy(
+        state, state.add_access("A"), [entry], shmem, [], f"bi:bi+{rows}, 0:{width}", f"0:{rows}, 0:{width}"
+    )
+    copy_node.swizzle = swizzle
+    tb_entry, tb_exit = state.add_map("rows", {"i": f"0:{rows}"}, schedule=dace.ScheduleType.GPU_ThreadBlock)
+    tasklet = state.add_tasklet(
+        "unswizzle",
+        {"s"},
+        {"b"},
+        f"if (bi + i < R) for (int c = 0; c < {width}; ++c)\n"
+        f"    b[(bi + i) * {width} + c] = s[dace::cuda::wgmma::swizzled_offset<{swizzle_bytes(swizzle)}, {dtype.ctype}>"
+        f"(i, c, {width})];",
+        language=dace.Language.CPP,
+    )
+    tasklet.environments = {WarpgroupMMA.full_class_path()}
+    state.add_memlet_path(shmem, tb_entry, tasklet, dst_conn="s", memlet=dace.Memlet(f"shmem[0:{rows}, 0:{width}]"))
+    state.add_memlet_path(
+        tasklet,
+        tb_exit,
+        exit_,
+        state.add_access("B"),
+        src_conn="b",
+        memlet=dace.Memlet(f"B[0:R, 0:{width}]", dynamic=True),
+    )
+    return sdfg
+
+
+@pytest.mark.parametrize("swizzle", [MemorySwizzle.B32, MemorySwizzle.B64, MemorySwizzle.B128])
+def test_memory_engine_swizzle_codegen(swizzle):
+    """A swizzled copy encodes the swizzle in its tensor map, and only its shared container is aligned to a swizzle
+    atom (8 rows of the span); other shared containers are naturally aligned."""
+    sdfg = _make_memory_engine_swizzled_load(dace.float16, swizzle)
+    span = swizzle_bytes(swizzle)
+    with dace.config.set_temporary("compiler", "cuda", "cuda_arch", value="90"):
+        code = {o.title: o.clean_code for o in sdfg.generate_code()}
+    assert f"_tma_box, CU_TENSOR_MAP_SWIZZLE_{span}B);" in code["Frame"]
+    assert f"__shared__ __align__({8 * span}) dace::float16 shmem[{64 * span // 2}];" in code["CUDA"]
+    assert "__shared__ uint64_t tma_bar[1];" in code["CUDA"]
+
+
+def test_memory_engine_swizzle_rejects_wide_box():
+    """The contiguous box extent must fit into the swizzle span."""
+    sdfg = _make_memory_engine_swizzled_load(dace.float16, MemorySwizzle.B128)
+    copy_node = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, CopyLibraryNode))
+    copy_node.swizzle = MemorySwizzle.B64
+    with dace.config.set_temporary("compiler", "cuda", "cuda_arch", value="90"):
+        with pytest.raises(ValueError, match="at most the 64 byte span of a 64B swizzle"):
+            sdfg.expand_library_nodes()
+
+
+def test_memory_engine_swizzle_serialization():
+    sdfg = _make_memory_engine_swizzled_load(dace.float32, MemorySwizzle.B64)
+    copy_sdfg = dace.SDFG.from_json(sdfg.to_json())
+    copy_node = next(n for n, _ in copy_sdfg.all_nodes_recursive() if isinstance(n, CopyLibraryNode))
+    assert copy_node.swizzle == MemorySwizzle.B64
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("swizzle", [MemorySwizzle.NONE, MemorySwizzle.B32, MemorySwizzle.B64, MemorySwizzle.B128])
+@pytest.mark.parametrize("dtype", [dace.float16, dace.float32])
+def test_memory_engine_swizzled_load(swizzle, dtype):
+    """The memory engine swizzles a tile as ``dace::cuda::wgmma::swizzled_offset`` describes (which the warpgroup MMA
+    expansions rely on), including a partial last tile."""
+    cp = _require_memory_engine()
+    sdfg = _make_memory_engine_swizzled_load(dtype, swizzle)
+    width = (swizzle_bytes(swizzle) or 16) // dtype.bytes
+    rows = 3 * 64 - 20
+    A = (cp.arange(rows * width) % 1000).astype(dtype.as_numpy_dtype()).reshape((rows, width))
+    B = cp.zeros_like(A)
+    sdfg(A=A, B=B, R=rows)
+    cp.testing.assert_array_equal(A, B)
+
+
 def _ids(extents):
     return "x".join(map(str, extents))
 
@@ -2857,3 +2949,8 @@ if __name__ == "__main__":
     test_copy_single_element_h2d()
     test_copy_two_element_h2d()
     test_copy_single_element_d2h()
+    for swizzle in (MemorySwizzle.B32, MemorySwizzle.B64, MemorySwizzle.B128):
+        test_memory_engine_swizzle_codegen(swizzle)
+    test_memory_engine_swizzle_rejects_wide_box()
+    test_memory_engine_swizzle_serialization()
+    test_memory_engine_swizzled_load(MemorySwizzle.B128, dace.float16)
