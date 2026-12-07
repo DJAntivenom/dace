@@ -139,6 +139,7 @@ static inline gpuError_t request_dynamic_shared_memory(const void *kernel,
   return err;
 }
 
+#ifdef __CUDACC__
 /// Linear thread index within the block.
 __device__ __forceinline__ unsigned int linear_thread_index() {
   return threadIdx.x + (threadIdx.y + threadIdx.z * blockDim.y) * blockDim.x;
@@ -148,6 +149,7 @@ __device__ __forceinline__ unsigned int linear_thread_index() {
 __device__ __forceinline__ bool is_leader_thread() {
   return linear_thread_index() == 0;
 }
+#endif
 
 }  // namespace cuda
 }  // namespace dace

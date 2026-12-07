@@ -43,7 +43,7 @@
 #include <cassert>
 #include <cstdint>
 
-#include "cpputil.h"
+#include "../cpputil.h"
 #include "cudacommon.cuh"
 
 // The wgmma instructions only exist on sm_90a. Code for other architectures

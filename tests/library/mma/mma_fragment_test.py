@@ -75,7 +75,7 @@ def test_codegen_accumulator():
     block barrier."""
     cuda, _ = cuda_code(round_trip_sdfg(64, 64), "legacy")
     load = cuda[cuda.index("// load") :]
-    assert "dace::cuda::wgmma::acc_coord(__e, __row, __col);" in load
+    assert "dace::cuda::wgmma::acc_coord(__e);" in load
     assert ": float(0);" in load  # Zero outside the tile
     store = cuda[cuda.index("// store") :]
     assert "if (__m < (64) && __col < (64)) c_tile[" in store
@@ -97,7 +97,7 @@ def test_codegen_a_fragment(dtype, elements):
     sdfg = mma_tile_sdfg(64, 64, k, dtype=dtype, a_in_registers=True)
     fragment_nodes(sdfg)["load_a"][0].swizzle = common.wgmma_swizzle_for(k, dtype)
     cuda, _ = cuda_code(sdfg)
-    assert f"dace::cuda::wgmma::a_coord<{elements}>(__e, __row, __col);" in cuda
+    assert f"dace::cuda::wgmma::a_coord<{elements}>(__e);" in cuda
     assert f"dace::cuda::wgmma::swizzled_offset<64, {dtype.ctype}>(__m, __col, {k})" in cuda
 
 
