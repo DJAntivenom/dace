@@ -288,7 +288,7 @@ def pure_code(ops: MMAOperands) -> str:
     span_b = common.swizzle_span_template(ops.swizzle_b)
     lines = [
         "const int __wg = dace::cuda::wgmma::warpgroup_index();",
-        "const int __lane = dace::cuda::wgmma::warpgroup_thread() % WARP_THREADS;",
+        "const int __lane = dace::cuda::wgmma::warpgroup_thread() % dace::cuda::WARP_THREADS;",
         f"for (int __s = 0; __s < {ops.fragments}; ++__s) {{",
         f"    for (int __i = 0; __i < {n_acc}; ++__i) {{",
         "        const auto [__row, __col] = dace::cuda::wgmma::acc_coord(__i);",
