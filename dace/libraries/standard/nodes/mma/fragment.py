@@ -154,7 +154,7 @@ def fragment_copy_code(info: dict) -> str:
         f"for (int __s = 0; __s < {fragments}; ++__s) {{",
         "DACE_UNROLL",
         *loops,
-        f"int [__row, __col] = {coord}",
+        f"auto [__row, __col] = {coord}",
         f"const int __m = (__wg * {fragments} + __s) * {common.FRAGMENT_ROWS} + __row;",
         body,
         *close,

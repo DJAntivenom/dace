@@ -10,7 +10,7 @@ namespace dace {
 /// @tparam Ts Type pack of the types to compare to.
 template <class T, class... Ts>
 static constexpr bool one_of(const T&& t, const Ts&&... ts) {
-  return (t == ts) || ...;
+  return ((t == ts) || ...);
 }
 
 }  // namespace dace

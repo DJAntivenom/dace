@@ -174,7 +174,7 @@ __host__ __device__ __forceinline__ int swizzled_offset(int row, int col,
     return row * row_elements + col;
   }
   static constexpr auto mask = [&]() constexpr {
-    static constexpr auto swizzle = detail::bytes_to_swizzle(swizzle_bytes);
+    constexpr auto swizzle = detail::bytes_to_swizzle(swizzle_bytes);
     switch (swizzle) {
       case detail::SwizzleLayout::NO_SWIZZLE:
         return 0;
