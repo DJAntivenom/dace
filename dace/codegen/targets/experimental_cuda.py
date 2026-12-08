@@ -435,7 +435,10 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         if kernel_spec.split_blocks:
             code, gdims = split_grid(grid_dims, block_dims)
             self._localcode.write(code, cfg, state_id, scope_entry)
-        self._localcode.write(dynamic_shared_memory_request(kernel_name, dynsmem_size), cfg, state_id, scope_entry)
+        static_smem_size = getattr(scope_entry, "_cuda_static_shared_memory", 0)
+        self._localcode.write(
+            dynamic_shared_memory_request(kernel_name, dynsmem_size, static_smem_size), cfg, state_id, scope_entry
+        )
         stream_var_name = Config.get("compiler", "cuda", "gpu_stream_name").split(",")[1]
         kargs = ", ".join(["(void *)&" + arg for arg in kernel_args_as_input])
         self._localcode.write(

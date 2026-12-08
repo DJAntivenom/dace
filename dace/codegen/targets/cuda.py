@@ -1994,7 +1994,10 @@ int dace_number_blocks = ((int) ceil({fraction} * dace_number_SMs)) * {occupancy
             code, gdims = split_grid(grid_dims, block_dims)
             self._localcode.write(code, cfg, state_id, scope_entry)
 
-        self._localcode.write(dynamic_shared_memory_request(kernel_name, dynsmem_size), cfg, state_id, scope_entry)
+        static_smem_size = getattr(scope_entry, "_cuda_static_shared_memory", 0)
+        self._localcode.write(
+            dynamic_shared_memory_request(kernel_name, dynsmem_size, static_smem_size), cfg, state_id, scope_entry
+        )
 
         self._localcode.write(
             """
@@ -3409,14 +3412,25 @@ def reset_shared_code(dataname: str, nodedesc: dt.Data, block_dims: list) -> str
     )
 
 
-def dynamic_shared_memory_request(kernel_name: str, dynsmem_size) -> str:
-    """Beyond the static limit, devices only grant dynamic shared memory to kernels that opt in; the opt-in, if any."""
+def dynamic_shared_memory_request(kernel_name: str, dynsmem_size, static_size: int = 0) -> str:
+    """
+    Beyond the static limit, devices only grant dynamic shared memory to kernels that opt in; the opt-in, if any.
+    The limit applies to the static and dynamic shared memory of a thread-block together.
+
+    :param kernel_name: The name of the kernel.
+    :param dynsmem_size: The bytes of dynamic shared memory the kernel is launched with.
+    :param static_size: The bytes of static shared memory the kernel declares.
+    :return: The code that requests the dynamic shared memory, or an empty string.
+    """
     limit = common.gpu_max_static_shared_memory()
-    if (dynsmem_size > limit) == False:
+    if common.get_gpu_backend() == "hip":
+        # The limit of HIP is on dynamic shared memory alone
+        static_size = 0
+    if (dynsmem_size + static_size > limit) == False:
         return ""
     request = f'DACE_KERNEL_REQUEST_DYNAMIC_SHARED_MEMORY({kernel_name}, "{kernel_name}", {_topy(dynsmem_size)});'
     if symbolic.issymbolic(dynsmem_size):
-        request = f"if (({_topy(dynsmem_size)}) > {limit}) {{\n{request}\n}}"
+        request = f"if (({_topy(dynsmem_size + static_size)}) > {limit}) {{\n{request}\n}}"
     return request
 
 
