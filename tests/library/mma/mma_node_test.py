@@ -455,6 +455,11 @@ def test_pure_tile(dtype, k, a_in_registers):
     for frag in (n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, MMAFragmentCopy)):
         if frag.role == FragmentRole.A:
             frag.swizzle = common.wgmma_swizzle_for(k, dtype)
+            # The configuration pass leaves the A tile alone (it is not an MMA operand), so its memory engine copy
+            # must write the layout that the fragment copy reads
+            for copy, _ in sdfg.all_nodes_recursive():
+                if isinstance(copy, CopyLibraryNode) and copy.label == "tma_a_tile":
+                    copy.swizzle = frag.swizzle
     M, N = 136, 72
     a, bt, expected = operands(cp, M, N, k, dtype)
     c = cp.zeros((M, N), dtype=cp.float32)

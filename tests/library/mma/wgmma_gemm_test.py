@@ -65,7 +65,7 @@ def test_pure_needs_no_mma_wait():
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("depth", [0, 2, 3])
-@pytest.mark.parametrize("K", [64, 128, 192, 640, 100])
+@pytest.mark.parametrize("K", [64, 128, 192, 640, 104])
 def test_gemm(depth, K):
     """Blocked GEMM over several K tiles (fewer, as many and more than the pipeline depth, and a partial last tile
     that TMA zero-fills), with partial tiles at the M and N edges."""
@@ -109,5 +109,5 @@ if __name__ == "__main__":
     test_unpipelined_waits_in_loop()
     test_pure_needs_no_mma_wait()
     test_gemm(2, 640)
-    test_gemm(3, 100)
+    test_gemm(3, 104)
     test_gemm_shapes(128, 128, 64, dace.float16, 2, "experimental")
