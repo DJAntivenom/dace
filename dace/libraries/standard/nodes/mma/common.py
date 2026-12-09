@@ -25,6 +25,7 @@ import dace
 from dace import data, dtypes, nodes, symbolic
 from dace.codegen.common import get_gpu_backend
 from dace.libraries.standard.nodes.copy.common import MemorySwizzle, swizzle_bytes
+from dace.sdfg import warp_specialization
 from dace.sdfg.scope import is_in_scope
 
 A_CONNECTOR = "_a"
@@ -221,6 +222,52 @@ def block_level_reason(sdfg: dace.SDFG, state: dace.SDFGState, node: nodes.Node)
     if threads % WARPGROUP_THREADS:
         return f"the block size of its kernel ({threads}) must be a multiple of {WARPGROUP_THREADS} (a warpgroup)"
     return None
+
+
+def group_threads(node: nodes.LibraryNode, block: int | None) -> int | None:
+    """The number of threads of the group that ``node`` acts on: its ``warpgroups`` if set, else the whole block of
+    ``block`` threads (None if that is unknown)."""
+    if node.warpgroups:
+        return node.warpgroups * WARPGROUP_THREADS
+    return block
+
+
+def group_reason(node: nodes.LibraryNode, block: int) -> str | None:
+    """Why the warpgroups ``node`` acts on (``first_warpgroup``, ``warpgroups``) do not fit in a block of ``block``
+    threads, or None."""
+    if node.warpgroups is None:
+        if node.first_warpgroup:
+            return "first_warpgroup needs warpgroups to be set"
+        return None
+    first, count = node.first_warpgroup, node.warpgroups
+    if count <= 0 or first < 0 or first + count > warpgroups(block):
+        return (
+            f"the warpgroups {first}:{first + count} it acts on must lie in the {warpgroups(block)} warpgroups of the "
+            "block"
+        )
+    return None
+
+
+def sizes_deferred(sdfg: dace.SDFG, state: dace.SDFGState, node: nodes.LibraryNode) -> bool:
+    """True if the warpgroup count of ``node`` is unset and its kernel contains a loop marked for warp
+    specialization: ``LowerWarpSpecialization`` then sets the count and sizes the fragments, so their checks wait."""
+    if node.warpgroups is not None:
+        return False
+    kstate, entry = kernel_scope(sdfg, state, node)
+    return entry is not None and warp_specialization.kernel_has_marked_loop(kstate, entry)
+
+
+def group_guard(node: nodes.LibraryNode, body: list[str]) -> list[str]:
+    """Device code declaring ``__wg``, the index of the executing warpgroup within the group of ``node``, and running
+    ``body`` only on threads of that group. Without a set ``warpgroups``, the group is the whole block (no guard)."""
+    if node.warpgroups is None:
+        return ["const int __wg = dace::cuda::wgmma::warpgroup_index();", *body]
+    return [
+        f"const int __wg = dace::cuda::wgmma::warpgroup_index() - {node.first_warpgroup};",
+        f"if (__wg >= 0 && __wg < {node.warpgroups}) {{",
+        *body,
+        "}",
+    ]
 
 
 def tile_reason(desc: data.Data, subset, rows: int, cols: int, name: str) -> str | None:
