@@ -767,7 +767,9 @@ class ExpandTransformation(PatternTransformation):
         # The node the expansion replaces is the one the user asked to measure.
         expansion.instrument = node.instrument
 
-        expansion.environments = copy.copy({a.full_class_path() for a in type(self).environments})
+        # Environments the expansion added to its own result (e.g., depending on the node) are kept
+        own = set(getattr(expansion, "environments", None) or set())
+        expansion.environments = own | {a.full_class_path() for a in type(self).environments}
         # A node without edges (e.g., a standalone barrier) would otherwise only be added by the edges moved below
         if expansion not in state.nodes():
             state.add_node(expansion)
