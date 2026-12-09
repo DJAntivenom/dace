@@ -112,7 +112,7 @@ class LowerMultipleBuffering(ppl.Pass):
         loops = [
             region
             for region in sdfg.all_control_flow_regions(recursive=True, parent_first=False)
-            if isinstance(region, LoopRegion) and region.pipeline_depth >= 2
+            if isinstance(region, LoopRegion) and region.pipeline_depth >= 2 and not region.is_warp_specialization
         ]
         names = set(self.buffers) if self.buffers is not None else None
         lowered = []
@@ -138,7 +138,7 @@ def lower_loop(loop: LoopRegion, depth: int, names: set[str] | None = None) -> t
     :return: ``(result, None)`` if the loop was lowered, else ``(None, reason)`` with the reason it was left unchanged.
     """
     sdfg = loop.sdfg
-    reason = _check_loop(loop)
+    reason = check_loop(loop)
     if reason is not None:
         return None, reason
     staged, rejected = find_staged_buffers(loop, sdfg, names)
@@ -153,14 +153,14 @@ def lower_loop(loop: LoopRegion, depth: int, names: set[str] | None = None) -> t
     end = get_loop_end(loop)
     slot = symbolic.symbol(sdfg.find_new_symbol(f"__mb_slot_{var}"))
 
-    produce, consume = _split_body(loop, staged)
+    produce, consume = split_body(loop, staged)
     for buffer in staged:
-        _add_slot_dimension(sdfg, loop, buffer.name, depth, slot)
+        add_slot_dimension(sdfg, loop, buffer.name, depth, slot)
 
     itersym = symbolic.pystr_to_symbolic(var)
     ahead = depth - 1
-    index = _normalized_index(itersym, start, stride)
-    trip_count = _normalized_index(end, start, stride) + 1
+    index = normalized_index(itersym, start, stride)
+    trip_count = normalized_index(end, start, stride) + 1
 
     # Prologue: load the first D-1 tiles
     prologue_var = sdfg.find_new_symbol(f"_mb_{var}")
@@ -174,7 +174,7 @@ def lower_loop(loop: LoopRegion, depth: int, names: set[str] | None = None) -> t
         initialize_expr=f"{prologue_var} = 0",
         update_expr=f"{prologue_var} = {prologue_var} + 1",
     )
-    prologue_body = _clone(produce, sdfg)
+    prologue_body = clone_region(produce, sdfg)
     prologue_body.replace_dict({var: _str(start + prologue_sym * stride)})
     prologue_body.replace_dict({slot.name: prologue_var})
     prologue.add_node(prologue_body, is_start_block=True)
@@ -187,7 +187,7 @@ def lower_loop(loop: LoopRegion, depth: int, names: set[str] | None = None) -> t
         initialize_expr=f"{var} = {_str(start + sympy.Max(trip_count - ahead, 0) * stride)}",
         update_expr=copy.deepcopy(loop.update_statement),
     )
-    epilogue_body = _clone(consume, sdfg)
+    epilogue_body = clone_region(consume, sdfg)
     # The iteration index is never negative, so C's ``%`` gives the slot without the floored ``py_mod``
     epilogue_body.replace_dict({slot.name: _str(symbolic.CMod(index, depth))})
     epilogue.add_node(epilogue_body, is_start_block=True)
@@ -238,7 +238,7 @@ def _add_war_barrier(produce: ControlFlowRegion) -> SDFGState:
     return state
 
 
-def _check_loop(loop: LoopRegion) -> str | None:
+def check_loop(loop: LoopRegion) -> str | None:
     """The reason ``loop`` cannot be lowered, or None."""
     if not loop.loop_variable:
         return "no loop variable"
@@ -269,7 +269,7 @@ def _own_blocks(region: AbstractControlFlowRegion):
             yield from (b for b in block.all_control_flow_blocks() if isinstance(b, ReturnBlock))
 
 
-def _normalized_index(value, start, stride):
+def normalized_index(value, start, stride):
     """The iteration index of ``value``, for a loop from ``start`` in steps of ``stride``."""
     if stride == 1:
         return value - start
@@ -280,7 +280,7 @@ def _str(expr) -> str:
     return symbolic.symstr(expr)
 
 
-def _split_body(loop: LoopRegion, staged: list[StagedBuffer]) -> tuple[ControlFlowRegion, ControlFlowRegion]:
+def split_body(loop: LoopRegion, staged: list[StagedBuffer]) -> tuple[ControlFlowRegion, ControlFlowRegion]:
     """Move the staged copies of ``loop`` into a new produce region and the rest of the body into a consume region,
     which become the body of the loop, in that order: produce, then consume."""
     sdfg = loop.sdfg
@@ -329,7 +329,7 @@ def _move_copy(old_state: SDFGState, state: SDFGState, staged_copy) -> None:
     state.add_edge(staged_copy.copy_node, second.src_conn, dst, second.dst_conn, second.data)
 
 
-def _add_slot_dimension(sdfg: SDFG, loop: LoopRegion, name: str, depth: int, slot: symbolic.symbol) -> None:
+def add_slot_dimension(sdfg: SDFG, loop: LoopRegion, name: str, depth: int, slot: symbolic.symbol) -> None:
     """Give ``name`` a leading dimension of ``depth`` slots, and index it with ``slot`` everywhere in ``loop``."""
     _prepend_dimension(sdfg.arrays[name], depth)
     _index_with_slot(loop.states(), name, depth, slot)
@@ -395,7 +395,7 @@ def _pass_slot_to_nested(
     return edges
 
 
-def _clone(region: ControlFlowRegion, sdfg: SDFG) -> ControlFlowRegion:
+def clone_region(region: ControlFlowRegion, sdfg: SDFG) -> ControlFlowRegion:
     """Deep copy of ``region``, with the parent pointers deepcopy drops restored."""
     new_region = copy.deepcopy(region)
     for block in [new_region, *new_region.all_control_flow_blocks()]:
