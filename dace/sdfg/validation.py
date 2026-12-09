@@ -247,6 +247,26 @@ def validate_control_flow_region(
     _no_writes_to_scalars_or_arrays_on_interstate_edges(sdfg)
 
 
+def _validate_warp_specialization(sdfg: "dace.sdfg.SDFG", cfg: "ControlFlowRegion"):
+    """Raise an ``InvalidSDFGError`` if ``cfg`` is a malformed warp-specialized region (a marked loop, a
+    warp-specialized conditional block or one of its branches)."""
+    # Avoid import loop
+    from dace.sdfg import warp_specialization as ws
+    from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+
+    reason, what = None, "Control flow region"
+    if isinstance(cfg, ControlFlowRegion):
+        reason = ws.warp_range_misuse_reason(cfg)
+    if reason is None and isinstance(cfg, LoopRegion) and cfg.is_warp_specialization:
+        reason = ws.marked_loop_reason(cfg)
+        what = "Loop marked for warp specialization"
+    elif reason is None and isinstance(cfg, ConditionalBlock) and ws.is_warp_specialized(cfg):
+        reason = ws.specialized_region_reason(cfg)
+        what = "Warp-specialized conditional block"
+    if reason is not None:
+        raise InvalidSDFGError(f"{what} {cfg.label} is invalid: {reason}", sdfg, None)
+
+
 def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context: bool):
     """Verifies the correctness of an SDFG by applying multiple tests.
 
@@ -283,6 +303,7 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
             raise InvalidSDFGError("Invalid name", sdfg, None)
 
         for cfg in sdfg.all_control_flow_regions():
+            _validate_warp_specialization(sdfg, cfg)
             if isinstance(cfg, ConditionalBlock):
                 continue
             blocks = cfg.nodes()

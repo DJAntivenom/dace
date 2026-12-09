@@ -18,6 +18,7 @@ from dace.transformation.passes.insert_async_waits import InsertAsyncWaits
 from dace.transformation.passes.multiple_buffering import LowerMultipleBuffering
 from dace.transformation.passes.relax_integer_powers import RelaxIntegerPowers
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
+from dace.transformation.passes.warp_specialization import LowerWarpSpecialization
 
 
 def generate_headers(sdfg: SDFG, frame: framecode.DaCeCodeGenerator) -> str:
@@ -340,13 +341,27 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     # chosen, because this decides whether a staged copy can be asynchronous. Must happen before expansion, which
     # reads the waits.
     async_passes = [ConfigureMMAOperands(), InsertAsyncWaits()]
-    if any(
-        isinstance(cfg, LoopRegion) and cfg.pipeline_depth >= 2 for cfg in sdfg.all_control_flow_regions(recursive=True)
-    ):
+    loops = [cfg for cfg in sdfg.all_control_flow_regions(recursive=True) if isinstance(cfg, LoopRegion)]
+    if any(loop.pipeline_depth >= 2 for loop in loops):
         async_passes.insert(0, LowerMultipleBuffering())
-    if pass_pipeline.Pipeline(async_passes).apply_pass(sdfg, {}):
+    # Loops marked for warp specialization are split into producer and consumer warps (experimental backend only)
+    marked = [loop for loop in loops if loop.is_warp_specialization]
+    if marked:
+        if config.Config.get("compiler", "cuda", "implementation") != "experimental":
+            raise ValueError(
+                f"Loop {marked[0].label} is marked for warp specialization, which only the experimental CUDA backend "
+                "supports (set compiler.cuda.implementation to experimental)"
+            )
+        # Between ConfigureMMAOperands, which lays out the operands in one sequential loop, and InsertAsyncWaits,
+        # which receives its report
+        async_passes.insert(len(async_passes) - 1, LowerWarpSpecialization())
+    async_results = pass_pipeline.Pipeline(async_passes).apply_pass(sdfg, {})
+    if async_results:
         infer_types.infer_connector_types(sdfg)
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
+        if validate and async_results.get("LowerWarpSpecialization"):
+            # Block barriers are still visible as Sync nodes before expansion
+            sdfg.validate()
 
     # GPU device maps nested in kernels become guarded or grid-strided parts of their kernel
     from dace.transformation.passes.lower_nested_gpu_device_maps import NestedGPUDeviceMapLowering

@@ -386,6 +386,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             unroll=node.loop.unroll,
             unroll_factor=node.loop.unroll_factor,
             pipeline_depth=node.loop.pipeline_depth,
+            is_warp_specialization=node.loop.is_warp_specialization,
             inverted=node.loop.inverted,
             update_before_condition=node.loop.update_before_condition,
         )
