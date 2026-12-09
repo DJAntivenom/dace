@@ -347,28 +347,11 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
     def add_grid_position(self, body: SDFG) -> tuple[SDFGState, dict[str, str]]:
         """A start state of ``body`` that reads the grid position of the thread once; returns it and the symbols that
         hold the block, the number of blocks, the thread and the number of threads of a block."""
-        taken = OrderedSet(body.symbols) | OrderedSet(body.arrays) | OrderedSet(body.free_symbols)
         registers = {"blk": "blockIdx.x", "nblk": "gridDim.x", "tid": "threadIdx.x", "nthr": "blockDim.x"}
-        ids = {}
-        for key in registers:
-            ids[key] = dace.utils.find_new_name(f"__dace_{key}", taken)
-            taken.add(ids[key])
-        start = body.start_block
-        id_state = body.add_state("persistent_ids", is_start_block=True)
-        body.add_edge(id_state, start, dace.InterstateEdge(assignments={ids[k]: f"{ids[k]}_value" for k in ids}))
-        tasklet = id_state.add_tasklet(
-            "persistent_ids",
-            {},
-            {f"__{k}": None for k in ids},
-            "\n".join(f"__{k} = {registers[k]};" for k in ids),
-            language=dtypes.Language.CPP,
+        id_state, names = helpers.add_symbol_state(
+            body, "persistent_ids", {f"__dace_{key}": expr for key, expr in registers.items()}
         )
-        for key, name in ids.items():
-            body.add_scalar(f"{name}_value", dtypes.int32, storage=dtypes.StorageType.Register, transient=True)
-            id_state.add_edge(
-                tasklet, f"__{key}", id_state.add_write(f"{name}_value"), None, dace.Memlet(f"{name}_value[0]")
-            )
-            body.add_symbol(name, dtypes.int32)
+        ids = {key: names[f"__dace_{key}"] for key in registers}
         return id_state, ids
 
     def stride_device_maps(self, body: SDFG, id_state: SDFGState, ids: dict[str, str]) -> int:
