@@ -12,6 +12,7 @@ from dace.libraries.standard.nodes.copy.common import (
 )
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.libraries.tileops.expansions import TILE_THREADS_MAP
+from dace.sdfg import warp_specialization
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.nodes import AccessNode, MapEntry, MapExit, NestedSDFG, Node, Tasklet
 from dace.sdfg.scope import is_in_scope
@@ -148,6 +149,12 @@ class DefaultSharedMemorySync(ppl.Pass):
     def insert_synchronization_after_nodes(self, nodes: dict[Node, SDFGState]):
         """Insert a block :class:`Sync` after each given node, ordered before the node's successors."""
         for node, state in nodes.items():
+            if warp_specialization.enclosing_warp_range(state) is not None:
+                # Only the warps of the branch would reach the barrier, which deadlocks
+                raise ValueError(
+                    f"A block barrier would be needed after {node} in {state.label}, which is inside a branch of a "
+                    "warp-specialized region: only memory engine loads may write shared memory there"
+                )
             sync = Sync("sync_threads", scope=SyncScope.BLOCK)
             state.add_node(sync)
             for succ in state.successors(node):
