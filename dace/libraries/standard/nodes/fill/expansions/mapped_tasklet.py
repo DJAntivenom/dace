@@ -42,11 +42,14 @@ class ExpandPure(ExpandTransformation):
         # whose spelling carries one comes back as bogus tokens.
         map_rng = {i: (0, s - 1, 1) for i, s in zip(map_params, map_lengths)}
         outputs = {inner_out: dace.memlet.Memlet(f"{out_name}[{','.join(map_params)}]")}
-        schedule = (
-            dace.dtypes.ScheduleType.GPU_Device
-            if out.storage == dace.dtypes.StorageType.GPU_Global
-            else dace.dtypes.ScheduleType.Default
-        )
+        if out.storage == dace.dtypes.StorageType.GPU_Global:
+            schedule = dace.dtypes.ScheduleType.GPU_Device
+        elif out.storage == dace.dtypes.StorageType.Register:
+            # Every thread fills its own registers: inside a kernel, a Default map would become a thread-block map,
+            # which spreads the elements of one thread's array over the threads of the block
+            schedule = dace.dtypes.ScheduleType.Sequential
+        else:
+            schedule = dace.dtypes.ScheduleType.Default
         state.add_mapped_tasklet(
             f"{node.label}_tasklet",
             map_rng,
