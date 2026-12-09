@@ -3624,8 +3624,41 @@ class ControlFlowRegion(AbstractControlFlowRegion):
     semantics, such as a loop or a function call.
     """
 
+    first_warp = Property(
+        dtype=int,
+        default=None,
+        allow_none=True,
+        serialize_if=lambda value: value is not None,
+        category="Scheduling",
+        desc="First warp of the thread block that runs this region, if it is a branch of a warp-specialized "
+        "conditional block (set by ``LowerWarpSpecialization``).",
+    )
+    num_warps = Property(
+        dtype=int,
+        default=None,
+        allow_none=True,
+        serialize_if=lambda value: value is not None,
+        category="Scheduling",
+        desc="Number of warps that run this region, if it is a branch of a warp-specialized conditional block.",
+    )
+    register_budget = Property(
+        dtype=int,
+        default=0,
+        serialize_if=lambda value: value != 0,
+        category="Scheduling",
+        desc="Registers per thread this branch of a warp-specialized conditional block runs with (``setmaxnreg``). "
+        "0 if the branch has no budget of its own.",
+    )
+
     def __init__(self, label="", sdfg=None, parent=None):
         super().__init__(label, sdfg, parent)
+
+    @property
+    def warp_range(self) -> tuple[int, int] | None:
+        """``(first_warp, num_warps)`` if this region is a branch of a warp-specialized conditional block, else None."""
+        if self.first_warp is None or self.num_warps is None:
+            return None
+        return self.first_warp, self.num_warps
 
 
 @make_properties
@@ -3701,6 +3734,14 @@ class LoopRegion(ControlFlowRegion):
         "it. ``LowerMultipleBuffering`` lowers loops with a depth of 2 or more, and ``InsertAsyncWaits`` pipelines their "
         "asynchronous memory engine (TMA) loads.",
     )
+    is_warp_specialization = Property(
+        dtype=bool,
+        default=False,
+        category="Scheduling",
+        desc="If True, this loop is a warp-specialized region: ``LowerWarpSpecialization`` splits it into a producer "
+        "warpgroup running its staged memory engine loads and consumer warpgroups running the rest, which hand over "
+        "the ``pipeline_depth`` slots of the staged buffers through mbarriers. Experimental CUDA backend only.",
+    )
 
     def __init__(
         self,
@@ -3715,6 +3756,7 @@ class LoopRegion(ControlFlowRegion):
         unroll: bool = False,
         unroll_factor: int = 0,
         pipeline_depth: int = 0,
+        is_warp_specialization: bool = False,
     ):
         super().__init__(label, sdfg)
 
@@ -3741,6 +3783,7 @@ class LoopRegion(ControlFlowRegion):
         self.unroll = unroll
         self.unroll_factor = unroll_factor
         self.pipeline_depth = pipeline_depth
+        self.is_warp_specialization = is_warp_specialization
         self._new_symbols_key = None
         self._new_symbols_value = {}
 
