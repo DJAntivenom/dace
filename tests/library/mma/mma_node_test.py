@@ -16,6 +16,7 @@ import dace
 from dace.libraries.standard import MMA, FragmentRole, MMAFragmentCopy
 from dace.libraries.standard.nodes.copy.common import MemorySwizzle
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
+from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.libraries.standard.nodes.mma import common
 from dace.sdfg.state import LoopRegion
 
@@ -58,18 +59,12 @@ def add_tma_load(state: dace.SDFGState, src, dst, src_subset: str, dst_subset: s
 
 
 def add_zero_fill(state: dace.SDFGState, name: str, elements: int, path=()):
-    """Zero the per-thread fragment ``name`` (in every thread, at kernel scope)."""
-    zero = state.add_tasklet(
-        f"zero_{name}",
-        {},
-        {"z": dace.pointer(dace.float32)},
-        f"for (int i = 0; i < {elements}; ++i) z[i] = 0.0f;",
-        language=dace.Language.CPP,
-    )
+    """Zero the per-thread fragment ``name`` (in every thread, at kernel scope) with a fill node."""
+    zero = FillLibraryNode(f"zero_{name}", value=0)
     if path:
         state.add_nedge(path[0], zero, dace.Memlet())
     access = state.add_access(name)
-    state.add_edge(zero, "z", access, None, dace.Memlet(f"{name}[0:{elements}]"))
+    state.add_edge(zero, "_fill_out", access, None, dace.Memlet(f"{name}[0:{elements}]"))
     return access
 
 
@@ -164,12 +159,20 @@ def mma_gemm_sdfg(
     warpgroups: int = 1,
     implementation: str = "wgmma",
     name: str = None,
+    warp_specialize: bool = False,
 ) -> dace.SDFG:
     """``C = A @ Bt^T`` for ``A: [M, K]``, ``Bt: [N, K]`` with a thread block per ``bm x bn`` tile of ``C``. A loop over
     the K tiles (``pipeline_depth=depth``) loads a tile of ``A`` and one of ``Bt`` with TMA and accumulates their
-    product with an ``MMA`` into a register fragment, which the block stores after the loop."""
+    product with an ``MMA`` into a register fragment, which the block stores after the loop.
+
+    ``warp_specialize`` marks the loop for warp specialization: the first of the ``warpgroups`` warpgroups then loads
+    and the others compute, so the accumulator is sized for ``warpgroups - 1`` warpgroups."""
     threads = common.WARPGROUP_THREADS * warpgroups
-    sdfg = dace.SDFG(name or f"mma_gemm_{implementation}_{dtype.to_string()}_{bm}x{bn}x{bk}_w{warpgroups}_d{depth}")
+    sdfg = dace.SDFG(
+        name
+        or f"mma_gemm_{implementation}_{dtype.to_string()}_{bm}x{bn}x{bk}_w{warpgroups}_d{depth}"
+        + ("_ws" if warp_specialize else "")
+    )
     inner = dace.SDFG(sdfg.name + "_kernel")
     for g in (sdfg, inner):
         g.add_array("A", ["M", "K"], dtype, dace.StorageType.GPU_Global)
@@ -178,13 +181,15 @@ def mma_gemm_sdfg(
     inner.add_array("a_tile", [bm, bk], dtype, dace.StorageType.GPU_Shared, transient=True)
     inner.add_array("b_tile", [bn, bk], dtype, dace.StorageType.GPU_Shared, transient=True)
     inner.add_array("c_tile", [bm, bn], dace.float32, dace.StorageType.GPU_Shared, transient=True)
-    acc_elements = common.accumulator_elements(bm, bn, threads)
+    consumers = warpgroups - 1 if warp_specialize else warpgroups
+    acc_elements = common.accumulator_elements(bm, bn, common.WARPGROUP_THREADS * consumers)
     inner.add_array("acc", [acc_elements], dace.float32, dace.StorageType.Register(force=True), transient=True)
 
     init = inner.add_state("init", is_start_block=True)
     add_zero_fill(init, "acc", acc_elements)
     loop = LoopRegion("ktiles", "kk < K", "kk", "kk = 0", f"kk = kk + {bk}")
     loop.pipeline_depth = depth
+    loop.is_warp_specialization = warp_specialize
     inner.add_node(loop)
     inner.add_edge(init, loop, dace.InterstateEdge())
     body = loop.add_state("body", is_start_block=True)
