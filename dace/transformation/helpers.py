@@ -11,6 +11,7 @@ from networkx import MultiDiGraph
 from ordered_set import OrderedSet
 
 from dace import data, dtypes, subsets, symbolic, typeclass
+from dace import utils as dace_utils
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, graph, nodes, utils
@@ -2113,3 +2114,42 @@ def move_branch_cfg_up_discard_conditions(if_block: ConditionalBlock, body_to_ta
         graph.add_edge(new_end_block, oe.dst, copy.deepcopy(oe.data))
 
     graph.remove_node(if_block)
+
+
+def add_symbol_state(
+    sdfg: SDFG, label: str, expressions: dict[str, str], dtype: typeclass = dtypes.int32
+) -> tuple[SDFGState, dict[str, str]]:
+    """Add a start state to ``sdfg`` that evaluates C++ expressions once and assigns them to new symbols.
+
+    A C++ tasklet writes each expression into a ``Register`` scalar, and the interstate edge to the former start block
+    assigns the scalars to the symbols. Used for values that only device code can read, such as the position of the
+    thread in the grid.
+
+    :param sdfg: The SDFG to add the state to.
+    :param label: The label of the state and of its tasklet.
+    :param expressions: Maps the wanted name of each symbol to the C++ expression it holds.
+    :param dtype: The type of the symbols.
+    :return: The new state, and a mapping from each wanted name to the name of the symbol, which is made unique.
+    """
+    taken = OrderedSet(sdfg.symbols) | OrderedSet(sdfg.arrays) | OrderedSet(sdfg.free_symbols)
+    names = {}
+    for wanted in expressions:
+        names[wanted] = dace_utils.find_new_name(wanted, taken)
+        taken.add(names[wanted])
+        taken.add(f"{names[wanted]}_value")
+    start = sdfg.start_block
+    state = sdfg.add_state(label, is_start_block=True)
+    sdfg.add_edge(state, start, InterstateEdge(assignments={name: f"{name}_value" for name in names.values()}))
+    connectors = {wanted: f"__out{i}" for i, wanted in enumerate(expressions)}
+    tasklet = state.add_tasklet(
+        label,
+        {},
+        dict.fromkeys(connectors.values()),
+        "\n".join(f"{connectors[wanted]} = {expr};" for wanted, expr in expressions.items()),
+        language=dtypes.Language.CPP,
+    )
+    for wanted, name in names.items():
+        sdfg.add_scalar(f"{name}_value", dtype, storage=dtypes.StorageType.Register, transient=True)
+        state.add_edge(tasklet, connectors[wanted], state.add_write(f"{name}_value"), None, Memlet(f"{name}_value[0]"))
+        sdfg.add_symbol(name, dtype)
+    return state, names
