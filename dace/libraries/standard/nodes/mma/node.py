@@ -5,9 +5,12 @@ from dataclasses import dataclass
 
 from dace import SDFG, SDFGState, dtypes, library, nodes, properties
 from dace.data import Array
+from dace.libraries.standard.environments.warp_specialization import WarpSpecialization
 from dace.libraries.standard.environments.wgmma import WarpgroupMMA
 from dace.libraries.standard.nodes.copy.common import MemorySwizzle
 from dace.libraries.standard.nodes.mma import common
+from dace.libraries.standard.nodes.sync import warpgroup_range_barrier_code
+from dace.sdfg import warp_specialization
 from dace.transformation.transformation import ExpandTransformation
 
 
@@ -20,7 +23,8 @@ class MMAOperands:
     k: int
     dtype: dtypes.typeclass
     """Type of ``A`` and ``B``."""
-    block_threads: int
+    group_threads: int
+    """Threads of the warpgroups the node acts on (the whole block unless ``warpgroups`` is set)."""
     a_in_registers: bool
     """Whether ``A`` is an A fragment (else a ``GPU_Shared`` tile)."""
     swizzle_a: MemorySwizzle | None
@@ -34,7 +38,7 @@ class MMAOperands:
     @property
     def fragments(self) -> int:
         """Number of 64-row fragments per warpgroup."""
-        return common.fragments_per_warpgroup(self.m, self.block_threads)
+        return common.fragments_per_warpgroup(self.m, self.group_threads)
 
     @property
     def k_steps(self) -> int:
@@ -56,9 +60,14 @@ def mma_operands(node: "MMA", state: SDFGState, wgmma: bool) -> tuple[MMAOperand
     reason = common.block_level_reason(sdfg, state, node)
     if reason is not None:
         return None, reason
-    threads = common.block_threads(sdfg, state, node)
+    reason = common.group_reason(node, common.block_threads(sdfg, state, node))
+    if reason is not None:
+        return None, reason
+    threads = common.group_threads(node, common.block_threads(sdfg, state, node))
+    # Inside a kernel with a loop marked for warp specialization, the count and the fragments are set by the lowering
+    deferred = common.sizes_deferred(sdfg, state, node)
     rows = common.FRAGMENT_ROWS * common.warpgroups(threads)
-    if m <= 0 or m % rows:
+    if m <= 0 or (m % rows and not deferred):
         return None, f"M ({m}) must be a positive multiple of 64 rows per warpgroup ({rows} for {threads} threads)"
     if n <= 0 or n % 8:
         return None, f"N ({n}) must be a positive multiple of 8"
@@ -91,7 +100,7 @@ def mma_operands(node: "MMA", state: SDFGState, wgmma: bool) -> tuple[MMAOperand
     if edges[common.C_INPUT_CONNECTOR].data.data != edges[common.C_OUTPUT_CONNECTOR].data.data:
         return None, f"{common.C_INPUT_CONNECTOR} and {common.C_OUTPUT_CONNECTOR} must be the same fragment"
     for conn in (common.C_INPUT_CONNECTOR, common.C_OUTPUT_CONNECTOR):
-        reason = _fragment_reason(descs[conn], edges[conn], common.ACCUMULATOR_TYPE, acc_elements, conn)
+        reason = _fragment_reason(descs[conn], edges[conn], common.ACCUMULATOR_TYPE, acc_elements, conn, deferred)
         if reason is not None:
             return None, reason
 
@@ -106,7 +115,7 @@ def mma_operands(node: "MMA", state: SDFGState, wgmma: bool) -> tuple[MMAOperand
     a_in_registers = a_desc.storage == dtypes.StorageType.Register
     if a_in_registers:
         elements = common.a_fragment_elements(m, k, dtype, threads)
-        reason = _fragment_reason(a_desc, edges[common.A_CONNECTOR], dtype, elements, "A")
+        reason = _fragment_reason(a_desc, edges[common.A_CONNECTOR], dtype, elements, "A", deferred)
         if reason is not None:
             return None, reason
     elif a_desc.storage == dtypes.StorageType.GPU_Shared:
@@ -145,12 +154,19 @@ def resolved_swizzle(swizzle: MemorySwizzle | None, k: int, dtype: dtypes.typecl
     return MemorySwizzle.NONE
 
 
-def _fragment_reason(desc, edge, dtype: dtypes.typeclass, elements: int, name: str) -> str | None:
-    """Why the connector of ``edge`` is not a whole register fragment of ``elements`` ``dtype`` values, or None."""
+def _fragment_reason(
+    desc, edge, dtype: dtypes.typeclass, elements: int, name: str, deferred: bool = False
+) -> str | None:
+    """Why the connector of ``edge`` is not a whole register fragment of ``elements`` ``dtype`` values, or None.
+
+    :param deferred: Skip the size check (the fragment is sized by ``LowerWarpSpecialization``).
+    """
     if not isinstance(desc, Array) or desc.storage != dtypes.StorageType.Register:
         return f"{name} must be a Register array (a fragment)"
     if desc.dtype != dtype:
         return f"{name} must be of type {dtype.to_string()} (got {desc.dtype.to_string()})"
+    if deferred:
+        return None
     if edge.data.subset.num_elements_exact() != elements or desc.total_size != elements:
         return f"{name} must be a whole fragment of {elements} elements per thread (got {desc.shape})"
     return None
@@ -229,13 +245,13 @@ def wgmma_code(node: "MMA", ops: MMAOperands, wait: bool) -> str:
     :param ops: Its operands.
     :param wait: Wait for the MMA to complete before returning (otherwise an ``MMAWait`` does).
     """
-    acc = common.accumulator_elements(ops.m, ops.n, ops.block_threads)
+    acc = common.accumulator_elements(ops.m, ops.n, ops.group_threads)
     c = common.C_OUTPUT_CONNECTOR
-    lines = ["const int __wg = dace::cuda::wgmma::warpgroup_index();"]
+    fence = []
     if node.proxy_fence:
         # Threads wrote the shared operands: make their writes visible to the async proxy before any MMA reads them
-        lines += ["dace::cuda::wgmma::fence_proxy_async_shared();", "__syncthreads();"]
-    lines.append("#ifdef DACE_WGMMA_ENABLED")
+        fence = ["dace::cuda::wgmma::fence_proxy_async_shared();", "__syncthreads();"]
+    lines = ["#ifdef DACE_WGMMA_ENABLED"]
     if ops.a_in_registers:
         lines += _a_register_packing(ops)
     lines += [
@@ -276,10 +292,11 @@ def wgmma_code(node: "MMA", ops: MMAOperands, wait: bool) -> str:
         "dace::cuda::wgmma::unsupported();",
         "#endif",
     ]
-    return "\n".join(lines)
+    # The block barrier of the fence stays outside the guard of the group, which not every thread enters
+    return "\n".join(fence + common.group_guard(node, lines))
 
 
-def pure_code(ops: MMAOperands) -> str:
+def pure_code(node: "MMA", ops: MMAOperands) -> str:
     """The device code of the ``pure`` expansion: every thread computes its own accumulator elements in the
     fragment layout of the warpgroup MMA instructions, reading A and B from shared memory (or gathering A from the
     A fragments of its quad with warp shuffles)."""
@@ -287,7 +304,6 @@ def pure_code(ops: MMAOperands) -> str:
     ctype = ops.dtype.ctype
     span_b = common.swizzle_span_template(ops.swizzle_b)
     lines = [
-        "const int __wg = dace::cuda::wgmma::warpgroup_index();",
         "const int __lane = dace::cuda::wgmma::warpgroup_thread() % dace::cuda::WARP_THREADS;",
         f"for (int __s = 0; __s < {ops.fragments}; ++__s) {{",
         f"    for (int __i = 0; __i < {n_acc}; ++__i) {{",
@@ -327,13 +343,13 @@ def pure_code(ops: MMAOperands) -> str:
         "    }",
         "}",
     ]
-    return "\n".join(lines)
+    return "\n".join(common.group_guard(node, lines))
 
 
-def _tasklet(node: "MMA", ops: MMAOperands, code: str) -> nodes.Tasklet:
+def _tasklet(node: "MMA", ops: MMAOperands, code: str, environments: list | None = None) -> nodes.Tasklet:
     operand = dtypes.pointer(ops.dtype)
     acc = dtypes.pointer(common.ACCUMULATOR_TYPE)
-    return nodes.Tasklet(
+    tasklet = nodes.Tasklet(
         node.label,
         inputs={common.A_CONNECTOR: operand, common.B_CONNECTOR: operand, common.C_INPUT_CONNECTOR: acc},
         outputs={common.C_OUTPUT_CONNECTOR: acc},
@@ -341,6 +357,9 @@ def _tasklet(node: "MMA", ops: MMAOperands, code: str) -> nodes.Tasklet:
         language=dtypes.Language.CPP,
         side_effects=True,
     )
+    if environments is not None:
+        tasklet.environments = {env.full_class_path() for env in environments}
+    return tasklet
 
 
 @library.expansion
@@ -375,8 +394,15 @@ class ExpandMMAPure(ExpandTransformation):
         ops, reason = mma_operands(node, parent_state, wgmma=False)
         if reason is not None:
             raise ValueError(f"Cannot expand {node.label}: {reason}")
-        # Threads may still read the operands while others overwrite them afterwards: every thread finishes first
-        return _tasklet(node, ops, pure_code(ops) + "\n__syncthreads();")
+        # Threads may still read the operands while others overwrite them afterwards: every thread finishes first. In a
+        # branch of a warp-specialized region, only the warps of the branch reach the node, which synchronize the
+        # warpgroups of the node through a named barrier instead.
+        if warp_specialization.enclosing_warp_range(parent_state) is not None:
+            if node.warpgroups is None:
+                raise ValueError(f"Cannot expand {node.label}: in a warp-specialized region, warpgroups must be set")
+            barrier = warpgroup_range_barrier_code(node.warpgroups)
+            return _tasklet(node, ops, pure_code(node, ops) + "\n" + barrier, [WarpgroupMMA, WarpSpecialization])
+        return _tasklet(node, ops, pure_code(node, ops) + "\n__syncthreads();")
 
 
 @library.node
@@ -421,6 +447,20 @@ class MMA(nodes.LibraryNode):
         default=True,
         desc="Fence and synchronize the block before the MMA, which makes shared operands written by threads visible "
         "to the warpgroup MMA.",
+    )
+    warpgroups = properties.Property(
+        dtype=int,
+        default=None,
+        allow_none=True,
+        category="Scheduling",
+        desc="Number of warpgroups that compute the tile, from ``first_warpgroup`` on. None for every warpgroup of the "
+        "block. Fragments are sized for this count. Set by ``LowerWarpSpecialization`` unless set by the user.",
+    )
+    first_warpgroup = properties.Property(
+        dtype=int,
+        default=0,
+        category="Scheduling",
+        desc="First warpgroup of the block that computes the tile (needs ``warpgroups``). Other threads skip the node.",
     )
 
     def __init__(
