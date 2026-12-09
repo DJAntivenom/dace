@@ -145,6 +145,16 @@ __device__ __forceinline__ unsigned int linear_thread_index() {
   return threadIdx.x + (threadIdx.y + threadIdx.z * blockDim.y) * blockDim.x;
 }
 
+/// Linear thread index within a block whose dimensions are known at compile
+/// time.
+template <unsigned int DIM_X, unsigned int DIM_Y, unsigned int DIM_Z>
+__device__ __forceinline__ unsigned int linear_thread_index() {
+  unsigned int index = threadIdx.x;
+  if (DIM_Y > 1) index += threadIdx.y * DIM_X;
+  if (DIM_Z > 1) index += threadIdx.z * DIM_X * DIM_Y;
+  return index;
+}
+
 /// The single thread that issues memory engine operations.
 __device__ __forceinline__ bool is_leader_thread() {
   return linear_thread_index() == 0;

@@ -152,6 +152,12 @@ __device__ __forceinline__ void tma_barrier_init(uint64_t* bar) {
   mbarrier_init_array(bar, 1, block_thread_count());
 }
 
+/// Arrive once on ``bar`` (e.g., to release a slot of a ring of staged
+/// buffers). Called by the arriving thread only.
+__device__ __forceinline__ void mbarrier_arrive(uint64_t* bar) {
+  (void)::cuda::ptx::mbarrier_arrive(bar);
+}
+
 /// Wait until the phase that ``token`` was taken in completes.
 __device__ __forceinline__ void mbarrier_wait_token(const uint64_t* barrier,
                                                     uint64_t token) {
