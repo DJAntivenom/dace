@@ -3,3 +3,4 @@ from .cpu import CPU
 from .cuda import CUDA
 from .memory_engine import MemoryEngine
 from .wgmma import WarpgroupMMA
+from .warp_specialization import WarpSpecialization
