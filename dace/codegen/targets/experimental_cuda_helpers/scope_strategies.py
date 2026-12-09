@@ -480,15 +480,12 @@ class ScopeManager:
 
 
 def flat_thread_index_expr(block_dims) -> str:
-    """The thread's flat index within its block, skipping unit block dimensions."""
-    terms = []
-    for i, dim_size in enumerate(block_dims):
-        if dim_size == 1:
-            continue
-        stride = [f"{block_dims[j]}" for j in range(i) if block_dims[j] > 1]
-        terms.append(" * ".join(stride + [f"threadIdx.{_named_idx(i)}"]))
-    joined = " + ".join(terms)
-    return f"({joined})" if len(terms) > 1 else joined
+    """The thread's flat index within its block, as a call of ``dace::cuda::linear_thread_index``: the template
+    overload for constant block dimensions, else the one reading ``blockDim``."""
+    if any(symbolic.issymbolic(d) for d in block_dims):
+        return "dace::cuda::linear_thread_index()"
+    dims = ", ".join(sym2cpp(d) for d in block_dims)
+    return f"dace::cuda::linear_thread_index<{dims}>()"
 
 
 def warp_index_expr(warp_id: str, warp_dim_bounds, i: int) -> str:
