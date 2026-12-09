@@ -24,9 +24,14 @@ def fragment_copy_info(node: "MMAFragmentCopy", state: SDFGState) -> tuple[dict 
     reason = common.block_level_reason(sdfg, state, node)
     if reason is not None:
         return None, reason
-    threads = common.block_threads(sdfg, state, node)
+    reason = common.group_reason(node, common.block_threads(sdfg, state, node))
+    if reason is not None:
+        return None, reason
+    threads = common.group_threads(node, common.block_threads(sdfg, state, node))
+    # Inside a kernel with a loop marked for warp specialization, the count and the fragments are set by the lowering
+    deferred = common.sizes_deferred(sdfg, state, node)
     per = common.FRAGMENT_ROWS * common.warpgroups(threads)
-    if rows <= 0 or rows % per:
+    if rows <= 0 or (rows % per and not deferred):
         return (
             None,
             f"rows ({rows}) must be a positive multiple of {common.FRAGMENT_ROWS} rows per warpgroup ({per} for {threads} threads)",
@@ -69,7 +74,7 @@ def fragment_copy_info(node: "MMAFragmentCopy", state: SDFGState) -> tuple[dict 
         dtype = tile_desc.dtype
     if frag_desc.dtype != dtype:
         return None, f"the fragment must be of type {dtype.to_string()} (got {frag_desc.dtype.to_string()})"
-    if frag_edge.data.subset.num_elements_exact() != elements or frag_desc.total_size != elements:
+    if not deferred and (frag_edge.data.subset.num_elements_exact() != elements or frag_desc.total_size != elements):
         return None, f"the fragment must hold {elements} elements per thread (got {frag_desc.shape})"
 
     swizzle = MemorySwizzle(node.swizzle)
@@ -115,7 +120,7 @@ def _tile_bounds(info: dict) -> tuple[str, str]:
     return sym2cpp(sizes[0]), sym2cpp(sizes[1])
 
 
-def fragment_copy_code(info: dict) -> str:
+def fragment_copy_code(node: "MMAFragmentCopy", info: dict) -> str:
     """The device code of an ``MMAFragmentCopy``. Elements outside a partial tile read as zero and are not written."""
     rows, cols, threads = info["rows"], info["cols"], info["threads"]
     fragments = common.fragments_per_warpgroup(rows, threads)
@@ -149,7 +154,6 @@ def fragment_copy_code(info: dict) -> str:
     else:
         body = f"if ({in_bounds}) {tile}[{offset}] = {tile_ctype}({frag}[{index}]);"
     lines = [
-        "const int __wg = dace::cuda::wgmma::warpgroup_index();",
         "DACE_UNROLL",
         f"for (int __s = 0; __s < {fragments}; ++__s) {{",
         "DACE_UNROLL",
@@ -160,7 +164,9 @@ def fragment_copy_code(info: dict) -> str:
         *close,
         "}",
     ]
+    lines = common.group_guard(node, lines)
     if info["sync"]:
+        # Outside the guard of the group, which not every thread enters
         # Other threads read the elements this one stored
         lines.append("__syncthreads();")
     return "\n".join(lines)
@@ -184,7 +190,7 @@ class ExpandMMAFragmentCopyNative(ExpandTransformation):
             node.label,
             inputs={common.FRAGMENT_INPUT_CONNECTOR: in_type},
             outputs={common.FRAGMENT_OUTPUT_CONNECTOR: out_type},
-            code=fragment_copy_code(info),
+            code=fragment_copy_code(node, info),
             language=dtypes.Language.CPP,
         )
 
@@ -219,6 +225,21 @@ class MMAFragmentCopy(nodes.LibraryNode):
         default=True,
         category="Scheduling",
         desc="End a store into shared memory with __syncthreads(), so every thread sees the whole tile.",
+    )
+    warpgroups = properties.Property(
+        dtype=int,
+        default=None,
+        allow_none=True,
+        category="Scheduling",
+        desc="Number of warpgroups whose fragments are copied, from ``first_warpgroup`` on. None for every warpgroup "
+        "of the block. Set by ``LowerWarpSpecialization`` unless set by the user.",
+    )
+    first_warpgroup = properties.Property(
+        dtype=int,
+        default=0,
+        category="Scheduling",
+        desc="First warpgroup of the block whose fragments are copied (needs ``warpgroups``). Other threads skip the "
+        "copy, but take part in its block barrier.",
     )
 
     def __init__(
