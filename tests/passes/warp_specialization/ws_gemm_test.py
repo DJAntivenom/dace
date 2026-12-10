@@ -19,8 +19,8 @@ import dace
 from tests.library.mma.mma_node_test import cuda_code, hopper, mma_gemm_sdfg, operands, require_wgmma
 
 
-def _gemm(name: str, depth: int = 2) -> dace.SDFG:
-    return mma_gemm_sdfg(depth, bm=128, bn=256, warpgroups=3, warp_specialize=True, name=name)
+def _gemm(name: str, depth: int = 2, bn: int = 256) -> dace.SDFG:
+    return mma_gemm_sdfg(depth, bm=128, bn=bn, warpgroups=3, warp_specialize=True, name=name)
 
 
 def _nvcc() -> str | None:
@@ -112,7 +112,10 @@ def test_compiles_without_local_memory(tmp_path):
 def test_gemm(depth, K):
     """Fewer, as many and more K tiles than slots, and a partial last tile; partial tiles at the M and N edges."""
     cp = require_wgmma()
-    sdfg = _gemm(f"ws_gemm_{depth}_{K}", depth)
+    # The planner does not reuse shared memory: the ring of ``depth`` stages (``(bm + bn) * 64 * 2`` bytes each) and the
+    # ``bm x bn`` fp32 tile of C must fit in the 227 KiB of a thread-block together. That holds for 256 columns at depth
+    # 2 (96 + 128 KiB) but not at depth 3 (144 + 128 KiB), which uses 128 columns (96 + 64 KiB).
+    sdfg = _gemm(f"ws_gemm_{depth}_{K}", depth, bn=256 if depth == 2 else 128)
     M, N = 200, 300
     a, bt, expected = operands(cp, M, N, K, dace.float16)
     c = cp.zeros((M, N), dtype=cp.float32)
