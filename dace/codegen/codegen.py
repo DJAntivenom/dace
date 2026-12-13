@@ -9,7 +9,7 @@ from dace.codegen.codeobject import CodeObject
 from dace.codegen.instrumentation import InstrumentationProvider
 from dace.codegen.targets import framecode
 from dace.config import Config
-from dace.sdfg import SDFG, infer_types
+from dace.sdfg import SDFG, infer_types, warp_specialization
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation import pass_pipeline
 from dace.transformation.pass_pipeline import FixedPointPipeline
@@ -376,12 +376,26 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
 
     LowerMemletAccessPolicies().apply_pass(sdfg, {})
 
+    # Thread-block maps in warp-specialized regions spread over the threads of their branch only
+    specialized = async_results and async_results.get("LowerWarpSpecialization")
+    branch_maps = warp_specialization.branch_thread_block_maps(sdfg) if specialized else set()
+
     # Recursively expand library nodes that have not yet been expanded
     sdfg.expand_library_nodes()
 
     # After expansion, run another pass of connector/type inference
     infer_types.infer_connector_types(sdfg)
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
+    if specialized:
+        # An expansion that creates a thread-block map would expect it to span the whole block
+        added = warp_specialization.branch_thread_block_maps(sdfg) - branch_maps
+        if added:
+            labels = ", ".join(sorted(entry.label for entry in added))
+            raise ValueError(
+                f"Library node expansions created thread-block maps in a warp-specialized region ({labels}), which "
+                "would only spread over the threads of their branch. Only library nodes whose expansions are checked "
+                "for this may run there (see warp_specialization.library_node_reason)."
+            )
 
     # Experimental readable generator: flatten nested SDFGs (so the connector-free + index-function
     # lowering applies uniformly, not stopping at NSDFG boundaries), then mark write-once data
