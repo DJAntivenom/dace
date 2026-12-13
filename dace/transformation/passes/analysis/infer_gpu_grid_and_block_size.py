@@ -7,7 +7,7 @@ import sympy
 
 from dace import SDFG, SDFGState, dtypes, symbolic
 from dace.codegen.targets.cuda import default_block_size, gpu_scope_maps_recursive, thread_block_extent
-from dace.sdfg import nodes
+from dace.sdfg import nodes, warp_specialization
 from dace.transformation import gpu_helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.add_threadblock_map import to_3d_dims, validate_block_size_limits
@@ -27,6 +27,9 @@ class InferGPUGridAndBlockSize(ppl.Pass):
         :raises ValueError: Explicit and inferred block sizes conflict.
         """
         kernel_dimensions_map: dict[nodes.MapEntry, tuple[list, list]] = dict()
+        # Thread-block maps in a branch of a warp-specialized region spread over the threads of the branch, not over
+        # the block: they do not determine its size (such a kernel has a constant ``gpu_block_size``)
+        self._branch_maps = {entry.map for entry in warp_specialization.branch_thread_block_maps(sdfg)}
         for _, state, map_entry in gpu_helpers.gpu_kernels(sdfg):
             raw_grid = map_entry.map.range.size(True)[::-1]
             grid_size = to_3d_dims(raw_grid)
@@ -61,13 +64,20 @@ class InferGPUGridAndBlockSize(ppl.Pass):
 
     def infer_gpu_block_size(self, state: SDFGState, kernel_map_entry: nodes.MapEntry) -> list | None:
         """The block size over the nested ``GPU_ThreadBlock`` maps (a set ``gpu_block_size`` must match), or ``None``."""
-        threadblock_maps = [
+        branch_maps = getattr(self, "_branch_maps", None)
+        if branch_maps is None:
+            branch_maps = {entry.map for entry in warp_specialization.branch_thread_block_maps(state.sdfg)}
+        all_threadblock_maps = [
             (tb_map, sym_map)
             for tb_map, sym_map in gpu_scope_maps_recursive(state.scope_subgraph(kernel_map_entry))
             if tb_map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
         ]
+        threadblock_maps = [(m, s) for m, s in all_threadblock_maps if m not in branch_maps]
 
         if not threadblock_maps:
+            if len(all_threadblock_maps) > len(threadblock_maps) and kernel_map_entry.map.gpu_block_size is not None:
+                # Only maps in branches: the kernel map still iterates over blocks, of the set size
+                return to_3d_dims(list(kernel_map_entry.map.gpu_block_size))
             return None
 
         # Thread-block sizes are 3D, so a user-set ``gpu_block_size`` is too, or it never matches them.
