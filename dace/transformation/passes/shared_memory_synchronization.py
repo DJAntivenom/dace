@@ -147,15 +147,23 @@ class DefaultSharedMemorySync(ppl.Pass):
         )
 
     def insert_synchronization_after_nodes(self, nodes: dict[Node, SDFGState]):
-        """Insert a block :class:`Sync` after each given node, ordered before the node's successors."""
+        """Insert a block :class:`Sync` after each given node, ordered before the node's successors.
+
+        Inside a branch of a warp-specialized region, only the warps of the branch reach the barrier (a block barrier
+        would deadlock), so it synchronizes the warpgroups of the branch instead.
+        """
         for node, state in nodes.items():
-            if warp_specialization.enclosing_warp_range(state) is not None:
-                # Only the warps of the branch would reach the barrier, which deadlocks
-                raise ValueError(
-                    f"A block barrier would be needed after {node} in {state.label}, which is inside a branch of a "
-                    "warp-specialized region: only memory engine loads may write shared memory there"
+            warp_range = warp_specialization.enclosing_warp_range(state)
+            if warp_range is None:
+                sync = Sync("sync_threads", scope=SyncScope.BLOCK)
+            else:
+                first, count = warp_range
+                sync = Sync(
+                    "sync_branch_threads",
+                    scope=SyncScope.WARPGROUP_RANGE,
+                    first_warpgroup=first // warp_specialization.WARPGROUP_WARPS,
+                    warpgroups=count // warp_specialization.WARPGROUP_WARPS,
                 )
-            sync = Sync("sync_threads", scope=SyncScope.BLOCK)
             state.add_node(sync)
             for succ in state.successors(node):
                 state.add_edge(sync, None, succ, None, dace.Memlet())
