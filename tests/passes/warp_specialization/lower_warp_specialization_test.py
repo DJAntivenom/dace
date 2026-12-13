@@ -258,12 +258,43 @@ def test_user_count_is_kept():
         sdfg.validate()
 
 
-def test_tasklets_are_not_allowed_in_the_loop():
+def test_tasklets_run_in_the_consumers():
     sdfg = _gemm()
     (body,) = _loop(sdfg).nodes()
     body.add_tasklet("extra", {}, {}, "", language=dace.Language.CPP)
-    with hopper(), pytest.raises(WarpSpecializationError, match="extra \\(Tasklet\\) is not supported"):
+    with hopper(), warnings.catch_warnings():
+        warnings.simplefilter("error")
+        loop, _ = _lower(sdfg)
+    assert [n.label for n in _nodes(loop.consume, dace.nodes.Tasklet)] == ["extra"]
+    assert not _nodes(loop.produce, dace.nodes.Tasklet)
+
+
+def test_block_wide_tasklet_code_warns():
+    sdfg = _gemm()
+    (body,) = _loop(sdfg).nodes()
+    body.add_tasklet("extra", {}, {}, "if (threadIdx.x == 0) {}", language=dace.Language.CPP)
+    with hopper(), pytest.warns(UserWarning, match="extra in warp-specialized loop .* block-wide"):
         _lower(sdfg)
+
+
+def test_library_nodes_outside_the_allow_list_are_rejected():
+    sdfg = _gemm()
+    (body,) = _loop(sdfg).nodes()
+    body.add_node(dace.libraries.standard.Reduce("extra_reduce", "lambda a, b: a + b"))
+    with hopper(), pytest.raises(WarpSpecializationError, match="extra_reduce \\(Reduce\\) is not supported"):
+        _lower(sdfg)
+
+
+def test_block_barriers_become_consumer_barriers():
+    sdfg = _gemm()
+    (body,) = _loop(sdfg).nodes()
+    body.add_node(Sync("user_barrier", scope=SyncScope.BLOCK))
+    with hopper():
+        loop, _ = _lower(sdfg)
+        sdfg.validate()
+    (barrier,) = [n for n in _nodes(loop.consume, Sync) if n.label == "user_barrier"]
+    assert barrier.scope == SyncScope.WARPGROUP_RANGE
+    assert (barrier.first_warpgroup, barrier.warpgroups) == (1, 2)
 
 
 def test_synchronous_copies_are_rejected():
@@ -354,6 +385,109 @@ def test_block_barrier_in_branch_is_rejected():
             sdfg.validate()
 
 
+def _consumer_state(loop: SpecializedLoop) -> dace.SDFGState:
+    (state,) = [s for s in loop.consume.states() if s.label == "body"]
+    return state
+
+
+def _add_map(state: dace.SDFGState, name: str, schedule: dace.ScheduleType, inner: bool = False) -> None:
+    """A map writing a new register array, nested in a thread-block map if ``inner``."""
+    state.sdfg.add_array(f"{name}_out", [32], dace.float32, storage=dace.StorageType.Register, transient=True)
+    if not inner:
+        state.add_mapped_tasklet(
+            name,
+            {"t": "0:32"},
+            {},
+            "o = 0",
+            {"o": dace.Memlet(f"{name}_out[t]")},
+            schedule=schedule,
+            external_edges=True,
+        )
+        return
+    outer_entry, outer_exit = state.add_map(f"{name}_outer", {"u": "0:1"}, schedule=dace.ScheduleType.GPU_ThreadBlock)
+    tasklet, _, inner_exit = state.add_mapped_tasklet(
+        name,
+        {"t": "0:32"},
+        {},
+        "o = 0",
+        {"o": dace.Memlet(f"{name}_out[t]")},
+        schedule=schedule,
+        input_nodes={},
+        output_nodes={},
+        external_edges=False,
+    )
+    (inner_entry,) = [n for n in state.predecessors(tasklet) if isinstance(n, dace.nodes.MapEntry)]
+    state.add_nedge(outer_entry, inner_entry, dace.Memlet())
+    state.add_memlet_path(
+        inner_exit,
+        outer_exit,
+        state.add_access(f"{name}_out"),
+        src_conn="OUT_o",
+        memlet=dace.Memlet(f"{name}_out[0:32]"),
+    )
+    inner_exit.add_out_connector("OUT_o")
+
+
+def test_thread_block_maps_are_allowed_in_branches():
+    sdfg = _gemm()
+    with hopper():
+        loop, _ = _lower(sdfg)
+        _add_map(_consumer_state(loop), "spread", dace.ScheduleType.GPU_ThreadBlock)
+        sdfg.validate()
+        assert {e.label for e in ws.branch_thread_block_maps(sdfg)} == {"spread_map"}
+
+
+@pytest.mark.parametrize(
+    "schedule,inner,match",
+    [
+        (dace.ScheduleType.GPU_ThreadBlock, True, "must not be nested in another thread-block map"),
+        (dace.ScheduleType.GPU_ThreadBlock_Dynamic, False, "must be Sequential or GPU_ThreadBlock"),
+    ],
+)
+def test_other_maps_are_rejected_in_branches(schedule, inner, match):
+    sdfg = _gemm()
+    with hopper():
+        loop, _ = _lower(sdfg)
+        _add_map(_consumer_state(loop), "bad", schedule, inner)
+        with pytest.raises(InvalidSDFGError, match=match):
+            sdfg.validate()
+
+
+def test_library_nodes_outside_the_allow_list_are_rejected_in_branches():
+    sdfg = _gemm()
+    with hopper():
+        loop, _ = _lower(sdfg)
+        _consumer_state(loop).add_node(dace.libraries.standard.Reduce("bad_reduce", "lambda a, b: a + b"))
+        with pytest.raises(InvalidSDFGError, match="bad_reduce \\(Reduce\\) is not supported"):
+            sdfg.validate()
+
+
+def test_shared_memory_barriers_in_branches_cover_the_branch():
+    """Only the warps of a branch reach a barrier inside it, so the barrier after a shared memory write there
+    synchronizes the warpgroups of the branch."""
+    # Avoid importing the GPU code generator at module level
+    from dace.transformation.passes.shared_memory_synchronization import DefaultSharedMemorySync
+
+    sdfg = _gemm()
+    with hopper():
+        loop, _ = _lower(sdfg)
+    state = _consumer_state(loop)
+    node = next(n for n in state.nodes() if isinstance(n, MMA))
+    DefaultSharedMemorySync().insert_synchronization_after_nodes({node: state})
+    (barrier,) = [n for n in state.nodes() if isinstance(n, Sync)]
+    assert barrier.scope == SyncScope.WARPGROUP_RANGE
+    assert (barrier.first_warpgroup, barrier.warpgroups) == (1, 2)
+
+
+def test_consumer_waits_for_the_slot_before_its_body():
+    sdfg = _gemm()
+    with hopper():
+        loop, _ = _lower(sdfg, waits=True)
+    start = loop.consume.start_block
+    assert isinstance(start, dace.SDFGState)
+    assert [type(n) for n in start.nodes() if not isinstance(n, dace.nodes.AccessNode)] == [MemoryEngineWait]
+
+
 if __name__ == "__main__":
     test_split_structure()
     test_register_budgets()
@@ -370,10 +504,23 @@ if __name__ == "__main__":
     test_user_count_must_cover_the_group()
     test_user_count_must_match_the_consumers()
     test_user_count_is_kept()
-    test_tasklets_are_not_allowed_in_the_loop()
+    test_tasklets_run_in_the_consumers()
+    test_block_wide_tasklet_code_warns()
+    test_library_nodes_outside_the_allow_list_are_rejected()
+    test_block_barriers_become_consumer_barriers()
     test_synchronous_copies_are_rejected()
     test_legacy_backend_is_rejected()
     test_architecture_is_checked()
     test_handover_barriers()
     test_lowered_region_validation()
     test_block_barrier_in_branch_is_rejected()
+    test_thread_block_maps_are_allowed_in_branches()
+    test_other_maps_are_rejected_in_branches(
+        dace.ScheduleType.GPU_ThreadBlock, True, "must not be nested in another thread-block map"
+    )
+    test_other_maps_are_rejected_in_branches(
+        dace.ScheduleType.GPU_ThreadBlock_Dynamic, False, "must be Sequential or GPU_ThreadBlock"
+    )
+    test_library_nodes_outside_the_allow_list_are_rejected_in_branches()
+    test_shared_memory_barriers_in_branches_cover_the_branch()
+    test_consumer_waits_for_the_slot_before_its_body()
