@@ -17,7 +17,7 @@ from dace.codegen.targets.cuda import (
 )
 from dace.codegen.targets.experimental_cuda import ExperimentalCUDACodeGen, KernelSpec
 from dace.codegen.targets.framecode import DaCeCodeGenerator
-from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
+from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes, warp_specialization
 from dace.sdfg.state import ControlFlowRegion
 from dace.transformation import helpers
 from dace.transformation.dataflow.add_threadblock_map import product
@@ -62,6 +62,64 @@ def emit_dim_index_definitions(
         dispatcher.defined_vars.add(var_name, DefinedType.Scalar, ctype)
 
     return map_range, sym_indices, sym_coords
+
+
+BRANCH_THREAD = "__dace_branch_thread"
+"""The index of a thread within the warp range of its branch, in a thread-block map of a warp-specialized region"""
+
+
+def emit_branch_index_definitions(
+    scope_map,
+    warp_range: tuple[int, int],
+    block_dims,
+    index_types,
+    scope_manager: "ScopeManager",
+    dispatcher: TargetDispatcher,
+):
+    """Open the scope of a thread-block map inside a branch of a warp-specialized region and define its parameters.
+
+    The iterations of the map are spread over the threads of the branch, counted from the first thread of its warp
+    range (:data:`BRANCH_THREAD`), with the last parameter varying fastest, as for coalesced accesses. If the map has
+    more iterations than the branch has threads, every thread runs a strided loop over them, else one iteration,
+    guarded if the map has fewer iterations than threads.
+
+    :param warp_range: ``(first_warp, num_warps)`` of the branch.
+    :param block_dims: The block dimensions of the kernel.
+    """
+    first_warp, num_warps = warp_range
+    first_thread = first_warp * warp_specialization.WARP_THREADS
+    branch_threads = num_warps * warp_specialization.WARP_THREADS
+    map_range = subsets.Range(scope_map.range)
+    sizes = map_range.size()
+    total = product(sizes)
+    thread = f"{flat_thread_index_expr(block_dims)} - {first_thread}"
+    if total <= branch_threads:
+        scope_manager.callsite_stream.write(
+            f"const int {BRANCH_THREAD} = {thread};",
+            scope_manager.cfg,
+            scope_manager.state_id,
+            scope_manager.entry_node,
+        )
+        if total < branch_threads:
+            scope_manager.open(condition=f"{BRANCH_THREAD} < {sym2cpp(total)}")
+    else:
+        scope_manager.open(
+            prefix=f"for (int {BRANCH_THREAD} = {thread}; {BRANCH_THREAD} < {sym2cpp(total)}; "
+            f"{BRANCH_THREAD} += {branch_threads}) "
+        )
+    for dim, (param, (start, _, step)) in enumerate(zip(scope_map.params, map_range)):
+        tail = product(sizes[dim + 1 :]) if dim + 1 < len(sizes) else 1
+        index = BRANCH_THREAD if tail == 1 else f"({BRANCH_THREAD} / ({sym2cpp(tail)}))"
+        if dim > 0:
+            index = f"({index} % ({sym2cpp(sizes[dim])}))"
+        if step != 1:
+            index = f"{index} * ({sym2cpp(step)})"
+        value = index if start == 0 else f"{sym2cpp(start)} + {index}"
+        ctype = index_types[param].ctype
+        scope_manager.callsite_stream.write(
+            f"{ctype} {param} = {value};", scope_manager.cfg, scope_manager.state_id, scope_manager.entry_node
+        )
+        dispatcher.defined_vars.add(param, DefinedType.Scalar, ctype)
 
 
 class ScopeGenerationStrategy(ABC):
@@ -223,6 +281,16 @@ class ThreadBlockScopeGenerator(ScopeGenerationStrategy):
 
             state = cfg.state(state_id)
             index_types = common.gpu_map_index_types(sdfg, state, node)
+            warp_range = warp_specialization.enclosing_warp_range(state)
+            if warp_range is not None:
+                # In a branch of a warp-specialized region, only the warps of the branch run the map
+                emit_branch_index_definitions(
+                    scope_map, warp_range, kernel_block_dims, index_types, scope_manager, self._dispatcher
+                )
+                self.codegen._frame.allocate_arrays_in_scope(sdfg, cfg, node, function_stream, callsite_stream)
+                self.dispatch_and_deallocate(sdfg, cfg, dfg_scope, state_id, node, function_stream, callsite_stream)
+                return
+
             map_range, symbolic_indices, _sym_coords = emit_dim_index_definitions(
                 scope_map, "threadIdx", index_types, callsite_stream, cfg, state_id, node, self._dispatcher
             )
