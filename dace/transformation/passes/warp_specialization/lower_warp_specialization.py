@@ -2,7 +2,7 @@
 """Lower loops marked for warp specialization into warp-specialized conditional blocks.
 
 A ``LoopRegion`` with ``is_warp_specialization`` and a ``pipeline_depth D >= 2``, whose body fills staged buffers with
-asynchronous memory engine loads and computes on them with ``MMA`` nodes, becomes::
+asynchronous memory engine loads and computes on them, becomes::
 
     ConditionalBlock
       if warps 0:4      (producer, register budget P)   loop { PRODUCE tile n into slot n % D }
@@ -12,20 +12,24 @@ for a block of ``T`` threads. Both loops have the range of the marked loop. The 
 copies and the others compute, concurrently. ``InsertAsyncWaits`` (in the same pipeline, after this pass) hands the
 slots over between them through ``full`` and ``empty`` mbarriers. This pass inserts no barriers or waits.
 
+The consumer loop runs the rest of the body: ``MMA`` nodes or general code (see ``body_reason``). Thread-block maps
+in it spread their iterations over the consumer threads only, and its block barriers become barriers over the
+consumer warpgroups.
+
 The branch conditions read the warp index of the thread from a symbol, which a new start state of the SDFG sets. Each
 branch switches to its register budget when it starts and back to the launch count when it ends.
 """
 
 import copy
+import re
+import warnings
 
 from dace import SDFG, config, dtypes, nodes, properties, symbolic
 from dace.codegen.targets.cpp import sym2cpp
-from dace.libraries.standard.nodes.copy.common import memory_engine_geometry
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.libraries.standard.nodes.mma import common as mma_common
-from dace.libraries.standard.nodes.mma.common import FragmentRole
-from dace.libraries.standard.nodes.mma.fragment import MMAFragmentCopy
 from dace.libraries.standard.nodes.mma.node import MMA
+from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.sdfg import warp_specialization as ws
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import helpers, transformation
@@ -105,40 +109,61 @@ def backend_reason() -> str | None:
     return None
 
 
+#: Device code that assumes the whole thread block runs it. Tasklets with it are only warned about: they cannot be
+#: analyzed, and inside the consumer branch only the consumer warps run them.
+_BLOCK_WIDE_CODE = re.compile(r"\b(threadIdx|blockDim|__syncthreads|__syncthreads_\w+)\b|\bbar(rier)?\.sync\b")
+
+
 def body_reason(loop: LoopRegion) -> str | None:
-    """Why the body of ``loop`` is not on the allow list of what a warp-specialized loop may contain, or None: states
-    run one after another without conditions, holding access nodes, memory engine loads, ``MMA`` nodes and loads of
-    ``A`` fragments."""
-    for block in loop.nodes():
-        if not isinstance(block, SDFGState):
-            return f"its body may only consist of states ({block.label} is a {type(block).__name__})"
-        if loop.out_degree(block) > 1 or loop.in_degree(block) > 1:
-            return f"the states of its body must run one after another ({block.label} branches)"
-    for edge in loop.edges():
-        if not edge.data.is_unconditional():
-            return f"the states of its body must run without conditions ({edge.src.label} -> {edge.dst.label})"
-    for state in loop.nodes():
-        for node in state.nodes():
-            if isinstance(node, (nodes.AccessNode, MMA)):
-                continue
-            if isinstance(node, CopyLibraryNode):
-                geometry, _ = memory_engine_geometry(node, state)
-                if node.implementation != "MemoryEngineBulk" or geometry is None or not geometry.is_load:
-                    return f"{node.label} must be a memory engine (TMA) load"
-                continue
-            if isinstance(node, MMAFragmentCopy) and FragmentRole(node.role) == FragmentRole.A:
-                continue
-            return (
-                f"{node.label} ({type(node).__name__}) is not supported in a warp-specialized loop, which holds "
-                "only access nodes, memory engine loads, MMA nodes and loads of A fragments"
-            )
-        for node in state.nodes():
-            if isinstance(node, MMA) and node.proxy_fence:
-                return (
+    """Why the body of ``loop`` holds something a warp-specialized loop cannot run, or None.
+
+    The staged copies, memory engine (TMA) loads, go to the producer. Everything else runs in the consumer branch,
+    on the consumer warps only, so it is limited to what does not assume the whole thread block: any control flow
+    (``check_loop`` rules out ``break``, ``continue`` and ``return``), access nodes, tasklets, nested SDFGs, Sequential
+    and thread-block maps (spread over the consumer threads) and the library nodes of
+    ``warp_specialization.library_node_reason``. Warns about tasklets whose code reads ``threadIdx`` or synchronizes
+    the block.
+    """
+    for node, state in ws.region_nodes(loop):
+        if isinstance(node, (nodes.AccessNode, nodes.MapExit, nodes.NestedSDFG)):
+            continue
+        if isinstance(node, nodes.Tasklet):
+            if _BLOCK_WIDE_CODE.search(node.code.as_string or ""):
+                warnings.warn(
+                    f"Tasklet {node.label} in warp-specialized loop {loop.label} uses block-wide thread indices or "
+                    "barriers, but only the consumer warps run it",
+                    UserWarning,
+                )
+            continue
+        if isinstance(node, nodes.MapEntry):
+            reason = ws.map_reason(node, state, before_inference=True)
+        elif isinstance(node, Sync) and node.scope == SyncScope.BLOCK:
+            reason = None  # Becomes a barrier over the consumer warpgroups (_rewrite_block_barriers)
+        elif isinstance(node, nodes.LibraryNode):
+            reason = ws.library_node_reason(node, state)
+            if reason is None and isinstance(node, MMA) and node.proxy_fence:
+                reason = (
                     f"threads write the operands of {node.label} (it needs a proxy fence and block barrier): only "
                     "memory engine loads may fill them"
                 )
+        else:
+            reason = f"{node.label} ({type(node).__name__}) is not supported in a warp-specialized loop"
+        if reason is not None:
+            return reason
     return None
+
+
+def _rewrite_block_barriers(consume: ControlFlowRegion, first_warpgroup: int, warpgroups: int) -> None:
+    """Turn the block barriers of the consumer body into barriers over the consumer warpgroups, which are the only
+    threads that reach them."""
+    for node, _ in ws.region_nodes(consume):
+        if isinstance(node, Sync) and node.scope == SyncScope.BLOCK:
+            node.scope = SyncScope.WARPGROUP_RANGE
+            node.first_warpgroup, node.warpgroups = first_warpgroup, warpgroups
+
+
+def _is_memory_engine_copy(node: nodes.Node | None) -> bool:
+    return isinstance(node, CopyLibraryNode) and node.implementation == "MemoryEngineBulk"
 
 
 def _raise(loop: LoopRegion, reason: str | None) -> None:
@@ -227,9 +252,11 @@ def lower_loop(loop: LoopRegion, warp_symbols: dict[int, str] | None = None) -> 
     # Candidate loop: loop control, allow list, staging and asynchrony
     _raise(loop, check_loop(loop))
     _raise(loop, body_reason(loop))
+    # Only memory engine loads are staged: other copies run per thread in the consumers (body_reason)
     staged, rejected = find_staged_buffers(loop, sdfg)
+    staged = [b for b in staged if all(_is_memory_engine_copy(c.copy_node) for c in b.copies)]
     staged_nodes = {c.copy_node for buffer in staged for c in buffer.copies}
-    copies = [(s, n) for s in loop.states() for n in s.nodes() if isinstance(n, CopyLibraryNode)]
+    copies = [(s, n) for s in loop.states() for n in s.nodes() if _is_memory_engine_copy(n)]
     if not copies:
         _raise(loop, "its body has no memory engine load to stage")
     for state, node in copies:
@@ -286,6 +313,7 @@ def lower_loop(loop: LoopRegion, warp_symbols: dict[int, str] | None = None) -> 
         budgets.add_switches(branch, budget, resolved.launch)
         branches.append(branch)
     plan.move_fills(branches[1], consumer)
+    _rewrite_block_barriers(consume, first_consumer, consumers)
     sdfg.reset_cfg_list()
 
     return SpecializedLoop(
