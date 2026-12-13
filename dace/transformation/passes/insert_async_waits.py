@@ -40,7 +40,7 @@ and ``empty[slot]``, on which each consumer warpgroup arrives once it is done wi
     init:      mbarrier_init(full, copies per stage); mbarrier_init(empty, consumer warpgroups)  (all threads)
     producer:  wait empty[n % D] for parity (n / D + 1) & 1; issue tile n -> slot n % D
     consumers: wait full[n % D] for parity (n / D) & 1; consume tile n;
-               wait for the MMAs; warpgroup barrier; one thread per warpgroup arrives on empty[n % D]
+               wait for the MMAs (if any); warpgroup barrier; one thread per warpgroup arrives on empty[n % D]
     teardown:  __syncthreads(); mbarrier_inval(full, empty)                                    (all threads)
 
 On the first use of a slot, the producer waits for the phase before the initial one, which a fresh barrier passes.
@@ -56,7 +56,7 @@ import copy
 import warnings
 from typing import Any
 
-from dace import SDFG, Memlet, SDFGState, dtypes, properties, subsets, symbolic
+from dace import SDFG, InterstateEdge, Memlet, SDFGState, dtypes, properties, subsets, symbolic
 from dace.codegen.targets.cpp import sym2cpp
 from dace.libraries.standard.environments.memory_engine import MemoryEngine
 from dace.libraries.standard.environments.warp_specialization import WarpSpecialization
@@ -86,6 +86,7 @@ from dace.libraries.standard.nodes.mma.node import MMA
 from dace.libraries.standard.nodes.mma.wait import MMAWait
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.sdfg import nodes
+from dace.sdfg import warp_specialization as ws
 from dace.sdfg.state import ControlFlowRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -538,11 +539,9 @@ def _insert_warp_specialized_waits(loop: SpecializedLoop) -> int:
         )
         state.add_nedge(release_wait, copy_node, Memlet())
 
-    # Consumers: wait until the slot is full, and release it once their MMAs read it
-    state = loop.consume.start_block
-    if not isinstance(state, SDFGState):
-        state = loop.consume.add_state_before(state, f"{loop.consume.label}_wait", is_start_block=True)
-    reads = [node for node in state.data_nodes() if node.data in staged and state.in_degree(node) == 0]
+    # Consumers: wait until the slot is full before anything of the body runs (it may read the slot anywhere, also
+    # in later states, maps or nested SDFGs), and release it once they are done with it
+    state = loop.consume.add_state_before(loop.consume.start_block, f"{loop.consume.label}_wait", is_start_block=True)
     full_wait = MemoryEngineWait(f"{loop.label}_full_wait", parity=symbolic.CMod(symbolic.int_floor(index, depth), 2))
     state.add_node(full_wait)
     state.add_edge(
@@ -552,13 +551,11 @@ def _insert_warp_specialized_waits(loop: SpecializedLoop) -> int:
         BARRIER_INPUT_NAME,
         Memlet(data=bars["full"], subset=_subset(slot)),
     )
-    for node in reads:
-        state.add_nedge(full_wait, node, Memlet())
 
-    (last,) = [b for b in loop.consume.nodes() if loop.consume.out_degree(b) == 0]
-    release = loop.consume.add_state_after(last, f"{loop.label}_release")
-    mma_wait = MMAWait(f"{loop.label}_mma_slot_wait")
-    release.add_node(mma_wait)
+    sinks = [b for b in loop.consume.nodes() if loop.consume.out_degree(b) == 0]
+    release = loop.consume.add_state(f"{loop.label}_release")
+    for sink in sinks:
+        loop.consume.add_edge(sink, release, InterstateEdge())
     barrier = Sync(
         f"{loop.label}_release_barrier",
         scope=SyncScope.WARPGROUP,
@@ -566,7 +563,12 @@ def _insert_warp_specialized_waits(loop: SpecializedLoop) -> int:
         warpgroups=loop.consumer_warpgroups,
     )
     release.add_node(barrier)
-    release.add_nedge(mma_wait, barrier, Memlet())
+    mmas = [node for node, _ in ws.region_nodes(loop.consume) if isinstance(node, MMA)]
+    if mmas:
+        # Asynchronous MMAs may still read the slot
+        mma_wait = MMAWait(f"{loop.label}_mma_slot_wait")
+        release.add_node(mma_wait)
+        release.add_nedge(mma_wait, barrier, Memlet())
     arrive = _barrier_tasklet(
         release,
         f"{loop.label}_release",
@@ -576,10 +578,8 @@ def _insert_warp_specialized_waits(loop: SpecializedLoop) -> int:
         [MemoryEngine, WarpSpecialization],
     )
     release.add_nedge(barrier, arrive, Memlet())
-    for state in _states(loop.consume):
-        for node in state.nodes():
-            if isinstance(node, MMA):
-                node.wait_placed = True
+    for node in mmas:
+        node.wait_placed = True
 
     # The accumulators are read after the loop: complete the MMAs into them (in the consumer branch)
     accumulators = _mma_accumulators(loop.consume)
