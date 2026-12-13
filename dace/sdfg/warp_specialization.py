@@ -179,6 +179,118 @@ def marked_loop_reason(loop: LoopRegion) -> str | None:
     return reason or _kernel_reason(kstate, entry)
 
 
+def library_node_reason(node: nodes.LibraryNode, state: SDFGState) -> str | None:
+    """Why library node ``node`` (in ``state``) may not run inside a warp-specialized region, or None.
+
+    Inside a branch, a thread-block map spreads its iterations over the threads of the branch only, not over the
+    whole block, and a block barrier deadlocks. An expansion that creates thread-block maps or reads ``threadIdx``
+    could therefore change its meaning silently. A library node joins this allow list only once its expansions have
+    been checked for such block-wide assumptions:
+
+    - ``MMA``, ``MMAWait`` and loads of ``A`` fragments (``MMAFragmentCopy``) act on the warpgroups of their own
+      properties and synchronize them through named barriers.
+    - ``Sync`` of a warp or of warpgroups (named barriers).
+    - Memory engine (TMA) loads and ``MemoryEngineWait``: only the leader thread issues, and waits are per thread.
+    - Copies that every thread runs on its own: single elements, or inside a thread-block map.
+    - A fill of ``Register`` data: every thread fills its own registers in a sequential map.
+    """
+    # Avoid import loop (library nodes import the SDFG modules)
+    from dace.libraries.standard.nodes.copy.common import memory_engine_geometry
+    from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
+    from dace.libraries.standard.nodes.fill.node import FillLibraryNode
+    from dace.libraries.standard.nodes.memory_engine_wait import MemoryEngineWait
+    from dace.libraries.standard.nodes.mma.common import FragmentRole
+    from dace.libraries.standard.nodes.mma.fragment import MMAFragmentCopy
+    from dace.libraries.standard.nodes.mma.node import MMA
+    from dace.libraries.standard.nodes.mma.wait import MMAWait
+    from dace.libraries.standard.nodes.sync import Sync, SyncScope
+
+    if isinstance(node, (MMA, MMAWait, MemoryEngineWait)):
+        return None
+    if isinstance(node, MMAFragmentCopy):
+        if FragmentRole(node.role) == FragmentRole.A:
+            return None
+        return f"{node.label} must load an A fragment: other fragment copies synchronize the whole block"
+    if isinstance(node, Sync):
+        if node.scope in (SyncScope.WARP, SyncScope.WARPGROUP, SyncScope.WARPGROUP_RANGE):
+            return None
+        return f"{node.label} is a {node.scope.value} barrier, which only the warps of the branch would reach"
+    if isinstance(node, CopyLibraryNode):
+        if node.implementation == "MemoryEngineBulk":
+            geometry, _ = memory_engine_geometry(node, state)
+            if geometry is not None and geometry.is_load:
+                return None
+        elif node.implementation in (None, "Auto", "Tasklet", "MappedTasklet") and _is_thread_level_copy(node, state):
+            return None
+        return (
+            f"{node.label} must be a memory engine (TMA) load, a single element or inside a thread-block map: other "
+            "copies spread their elements over the threads of the whole block"
+        )
+    if isinstance(node, FillLibraryNode):
+        edges = [e for e in state.out_edges(node) if not e.data.is_empty()]
+        if edges and all(state.sdfg.arrays[e.data.data].storage == dtypes.StorageType.Register for e in edges):
+            return None
+        return f"{node.label} may only fill Register data, which every thread fills on its own"
+    return (
+        f"{node.label} ({type(node).__name__}) is not supported in a warp-specialized region, whose library nodes "
+        "are limited to MMA, MMAWait, loads of A fragments, warp and warpgroup Sync, memory engine loads and waits, "
+        "and fills of Register data"
+    )
+
+
+def _is_thread_level_copy(node: nodes.LibraryNode, state: SDFGState) -> bool:
+    """True if every thread runs copy ``node`` on its own: it is nested in a thread-level map or moves one element,
+    which ``select_copy_implementation`` then expands into per-thread code."""
+    if _in_thread_level_scope(state, node):
+        return True
+    edges = [e for e in state.all_edges(node) if not e.data.is_empty()]
+    return bool(edges) and all(e.data.subset is not None and e.data.subset.num_elements_exact() == 1 for e in edges)
+
+
+def _in_thread_level_scope(state: SDFGState, node: nodes.Node) -> bool:
+    """True if ``node`` is nested in a thread-block or ``GPU_Warp`` map, in its state or around its SDFG."""
+    sdict = state.scope_dict()
+    scope = sdict[node]
+    while scope is not None:
+        if scope.schedule in _THREAD_BLOCK_SCHEDULES or scope.schedule == dtypes.ScheduleType.GPU_Warp:
+            return True
+        scope = sdict[scope]
+    return in_thread_block_map(state.sdfg)
+
+
+def map_reason(entry: nodes.MapEntry, state: SDFGState, before_inference: bool = False) -> str | None:
+    """Why map ``entry`` (in ``state``) may not run inside a warp-specialized region, or None.
+
+    Sequential maps run on every thread of the branch. A ``GPU_ThreadBlock`` map spreads its iterations over the
+    threads of the branch (counted from the first thread of its warp range), so it must not be nested in another
+    thread-level map.
+
+    :param before_inference: Also accept ``Default`` maps, which schedule inference turns into one of the above.
+    """
+    schedule = entry.map.schedule
+    allowed = [dtypes.ScheduleType.Sequential, dtypes.ScheduleType.GPU_ThreadBlock]
+    if before_inference:
+        allowed.append(dtypes.ScheduleType.Default)
+    if schedule not in allowed:
+        return f"maps in a warp-specialized region must be Sequential or GPU_ThreadBlock ({entry.label} is {schedule.name})"
+    if schedule != dtypes.ScheduleType.Sequential and _in_thread_level_scope(state, entry):
+        return f"{entry.label} must not be nested in another thread-block map inside a warp-specialized region"
+    return None
+
+
+def branch_thread_block_maps(sdfg: dace.SDFG) -> set[nodes.MapEntry]:
+    """Every ``GPU_ThreadBlock`` map inside a branch of a warp-specialized conditional block of ``sdfg``."""
+    found = set()
+    for region in sdfg.all_control_flow_regions(recursive=True):
+        if not is_warp_specialized(region):
+            continue
+        for _, branch in region.branches:
+            for node, _ in region_nodes(branch):
+                if isinstance(node, nodes.MapEntry) and node.map.schedule in _THREAD_BLOCK_SCHEDULES:
+                    found.add(node)
+    return found
+
+
 def _condition_matches(condition, symbol_candidates: set[str], first: int, count: int) -> bool:
     """True if the branch condition ``condition`` selects exactly the warp range ``first``, ``count``."""
     if condition is None:
@@ -240,17 +352,24 @@ def specialized_region_reason(block: ConditionalBlock) -> str | None:
             total_registers += budget * count * WARP_THREADS
 
         first_wg, wgs = first // WARPGROUP_WARPS, count // WARPGROUP_WARPS
-        for node, _ in region_nodes(branch):
-            if isinstance(node, (MMA, MMAFragmentCopy)):
-                if node.warpgroups != wgs or node.first_warpgroup != first_wg:
-                    return (
-                        f"{node.label} must act on the warpgroups of its branch {branch.label} (warpgroups={wgs}, "
-                        f"first_warpgroup={first_wg}; got {node.warpgroups}, {node.first_warpgroup})"
-                    )
-            elif isinstance(node, Sync) and node.scope == SyncScope.BLOCK:
+        for node, nstate in region_nodes(branch):
+            if isinstance(node, (MMA, MMAFragmentCopy)) and (
+                node.warpgroups != wgs or node.first_warpgroup != first_wg
+            ):
+                return (
+                    f"{node.label} must act on the warpgroups of its branch {branch.label} (warpgroups={wgs}, "
+                    f"first_warpgroup={first_wg}; got {node.warpgroups}, {node.first_warpgroup})"
+                )
+            if isinstance(node, Sync) and node.scope == SyncScope.BLOCK:
                 return f"{branch.label} must not contain a block barrier ({node.label}): only its warps reach it"
-            elif isinstance(node, nodes.MapEntry) and node.schedule != dtypes.ScheduleType.Sequential:
-                return f"maps in {branch.label} must be Sequential ({node.label} is {node.schedule.name})"
+            if isinstance(node, nodes.LibraryNode):
+                reason = library_node_reason(node, nstate)
+                if reason is not None:
+                    return f"in {branch.label}: {reason}"
+            elif isinstance(node, nodes.MapEntry):
+                reason = map_reason(node, nstate)
+                if reason is not None:
+                    return f"in {branch.label}: {reason}"
             elif isinstance(node, nodes.NestedSDFG):
                 for region in node.sdfg.all_control_flow_regions(recursive=True):
                     if is_warp_specialized(region):
